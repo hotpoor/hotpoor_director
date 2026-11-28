@@ -4,7 +4,7 @@
   const studio=window.directorStudio,client=crypto.randomUUID().replaceAll('-','');
   let projectId=null,leases={},held=new Set(),pending=new Map(),hover=null,focus=null;
   let socket=null,reconnectTimer=null,renewTimer=null,syncTimer=null,online=false,retry=500;
-  let revision=0,leaseRevision=-1,maintenance=false,syncing=false;
+  let revision=0,leaseRevision=-1,maintenance=false,syncing=false,jobsVersion='';
   const label=document.createElement('span');label.id='live-status';label.setAttribute('role','status');document.querySelector('#save-status').after(label);
   const style=document.createElement('style');style.textContent=`
     #live-status{font-size:11px;color:#94a9b7;margin-left:12px}
@@ -130,16 +130,29 @@
   }
   function connect(){
     const id=projectId;
-    if(!active(id)||window.directorPublicShare||socket)return;
+    if(!active(id)||socket)return;
     clearTimeout(reconnectTimer);
     const url=new URL('/api/live-editing/'+id,location.href);
     url.protocol=location.protocol==='https:'?'wss:':'ws:';
+    url.searchParams.set('jobs_version',jobsVersion);
+    if(window.directorPublicShare)url.searchParams.set('share',window.directorPublicShare);
     const connection=new WebSocket(url);
     socket=connection;
+    connection.onopen=()=>{
+      if(socket!==connection||!active(id)||!window.directorPublicShare)return;
+      retry=500;
+      label.textContent='生成状态已连接';
+    };
     connection.onmessage=event=>{
       if(socket!==connection||!active(id))return;
       let data;
       try{data=JSON.parse(event.data);}catch{return;}
+      if(data.type==='jobs'){
+        if(!data.history&&data.previous!==jobsVersion){jobsVersion='';connection.close();return;}
+        studio.receiveJobHistory(data);
+        jobsVersion=data.version;
+        return;
+      }
       if(!Number.isInteger(data.revision)||!data.leases)return;
       if(!online){
         online=true;retry=500;
@@ -153,7 +166,7 @@
       socket=null;online=false;clearTimeout(renewTimer);renewTimer=null;
       if(!active(id))return;
       if(event.code===4401||event.code===4404){label.textContent='协作暂停 · 请重新打开画布';return;}
-      label.textContent='协作断开 · 正在重连…';
+      label.textContent=window.directorPublicShare?'生成状态断开 · 正在重连…':'协作断开 · 正在重连…';
       reconnectTimer=setTimeout(connect,retry);
       retry=Math.min(retry*2,10000);
     };
@@ -163,12 +176,13 @@
     reconnectTimer=renewTimer=syncTimer=null;
     const previous=socket;
     socket=null;online=false;projectId=null;leases={};held.clear();pending.clear();
-    hover=focus=null;revision=0;leaseRevision=-1;retry=500;maintenance=syncing=false;
+    hover=focus=null;revision=0;leaseRevision=-1;retry=500;maintenance=syncing=false;jobsVersion='';
     previous?.close();
   }
   window.addEventListener('director-project-opened',()=>{
     reset();projectId=project().block_id;
-    if(!window.directorPublicShare){label.textContent='正在连接协作…';connect();}
+    label.textContent=window.directorPublicShare?'正在连接生成状态…':'正在连接协作…';
+    connect();
   });
   window.addEventListener('director-project-closed',reset);
   window.addEventListener('director-project-updated',paint);

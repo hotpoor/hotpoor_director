@@ -78,7 +78,7 @@ app.whenReady().then(async()=>{
   await wait(b,"directorTimeline.data().start===3");
   fs.writeFileSync(path.join(directory,'live-locks.png'),(await b.webContents.capturePage()).toPNG());
   for(const page of [a,b]){
-    if(await js(page,"editingRequests.some(([url,method])=>url.endsWith('/editing')&&method==='GET')"))throw Error('Editor still polls /editing');
+    if(await js(page,"editingRequests.some(([url,method])=>['/editing','/history'].some(suffix=>url.endsWith(suffix))&&method==='GET')"))throw Error('Editor still fetches /editing or /history');
   }
   a.destroy();
   await wait(b,"!document.querySelector('#timeline-panel').classList.contains('edit-locked')");

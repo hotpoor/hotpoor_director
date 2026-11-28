@@ -130,7 +130,7 @@ def application(config, pool, entities):
     from backend.inference import InferenceManager
     from backend.wiki import wiki_routes
     connection = load_connection(config)
-    return tornado.web.Application([
+    app = tornado.web.Application([
         (r'/', IndexHandler), (r'/api/login', LoginHandler), (r'/api/setup', SetupHandler),
         (r'/favicon.ico', tornado.web.RedirectHandler, {'url': '/static/brand/favicon.ico'}),
         (r'/api/me', MeHandler), (r'/api/logout', LogoutHandler),
@@ -143,3 +143,7 @@ def application(config, pool, entities):
        auth_slots=asyncio.Semaphore(4), bootstrap_token=os.environ.get('DIRECTOR_BOOTSTRAP_TOKEN', ''),
        compiled_template_cache=not config.get('development', False),
        static_hash_cache=not config.get('development', False), debug=False)
+    if not config.get('cloud_mode'):
+        from backend.generation import LocalJobTracker
+        app.settings['local_jobs'] = LocalJobTracker(entities, app.settings)
+    return app

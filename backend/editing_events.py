@@ -9,10 +9,28 @@ import psycopg
 from tornado.web import HTTPError
 
 from backend.editing import TTL, active_leases, presence_id
+from backend.job_history import history_snapshot, update_frame
 
 
 CHANNEL = 'director_editing'
 logger = logging.getLogger(__name__)
+
+
+class Changes:
+    def __init__(self, topics):
+        self.topics = set(topics)
+        self.event = asyncio.Event()
+        self.event.set()
+
+    def add(self, topic):
+        self.topics.add(topic)
+        self.event.set()
+
+    def take(self):
+        topics = self.topics
+        self.topics = set()
+        self.event.clear()
+        return topics
 
 
 class EditingEvents:
@@ -38,36 +56,50 @@ class EditingEvents:
         return {'revision': int(project['revision'] or 1), 'leases': active_leases(presence),
                 'lease_revision': presence.get('lease_revision', 0), 'ttl': TTL}
 
-    async def states(self, project_id, owner_id):
+    async def states(self, project_id, owner_id, job_version=None, *, include_editing=True):
         if self.closed:
             return
         if self.listener is None:
             self.listener = asyncio.create_task(self.listen())
         await asyncio.wait_for(self.ready.wait(), timeout=8)
-        event = asyncio.Event()
-        self.subscribers[project_id].add(event)
-        event.set()
+        job_topic = 'jobs:' + project_id
+        topics = ([project_id] if include_editing else []) + ([job_topic] if job_version is not None else [])
+        changes = Changes(topics)
+        for topic in topics:
+            self.subscribers[topic].add(changes)
         previous = None
+        previous_jobs = None
         try:
             while not self.closed:
+                expiry = None
                 if previous and previous['leases']:
                     expiry = min(lease['expires'] for lease in previous['leases'].values())
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(event.wait(), timeout=max(0.01, expiry - time.time()))
+                    try:
+                        await asyncio.wait_for(changes.event.wait(), timeout=max(0.01, expiry - time.time()))
+                    except TimeoutError:
+                        changes.add(project_id)
                 else:
-                    await event.wait()
+                    await changes.event.wait()
                 if self.closed:
                     return
-                event.clear()
-                state = await self.snapshot(project_id, owner_id)
-                if state != previous:
-                    previous = state
-                    yield state
+                current = changes.take()
+                if project_id in current or (expiry is not None and expiry <= time.time()):
+                    state = await self.snapshot(project_id, owner_id)
+                    if state != previous:
+                        previous = state
+                        yield state
+                if job_topic in current:
+                    snapshot = await history_snapshot(self.shards, project_id, owner_id)
+                    job_version, frame = update_frame(snapshot, job_version, previous_jobs)
+                    previous_jobs = snapshot
+                    if frame:
+                        yield frame
         finally:
-            watchers = self.subscribers[project_id]
-            watchers.discard(event)
-            if not watchers:
-                del self.subscribers[project_id]
+            for topic in topics:
+                watchers = self.subscribers[topic]
+                watchers.discard(changes)
+                if not watchers:
+                    del self.subscribers[topic]
 
     async def listen(self):
         while not self.closed:
@@ -78,12 +110,12 @@ class EditingEvents:
                     await conn.execute('LISTEN ' + CHANNEL)
                     self.ready.set()
                     # Recheck subscribed projects after a database listener reconnects.
-                    for watchers in self.subscribers.values():
-                        for event in watchers:
-                            event.set()
+                    for topic, watchers in self.subscribers.items():
+                        for changes in watchers:
+                            changes.add(topic)
                     async for notification in conn.notifies():
-                        for event in self.subscribers.get(notification.payload, ()):
-                            event.set()
+                        for changes in self.subscribers.get(notification.payload, ()):
+                            changes.add(notification.payload)
             except (OSError, psycopg.Error):
                 logger.warning('Director editing notifications disconnected', exc_info=True)
             finally:
@@ -93,8 +125,8 @@ class EditingEvents:
     async def close(self):
         self.closed = True
         for watchers in self.subscribers.values():
-            for event in watchers:
-                event.set()
+            for changes in watchers:
+                changes.event.set()
         if self.listener is not None:
             self.listener.cancel()
             with suppress(asyncio.CancelledError):

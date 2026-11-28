@@ -6,12 +6,13 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from tornado.web import HTTPError
 
-from backend.generation import CancelGenerationHandler, HistoryHandler
+from backend.generation import CancelGenerationHandler, LocalJobTracker
 
 
 class Pool:
     def __init__(self, rows):
         self.rows = rows
+        self.shard_pools = [self]
         self.statements = []
 
     @asynccontextmanager
@@ -77,16 +78,16 @@ def test_completion_race_does_not_overwrite_completed_result():
     (False,{'status':{'status_str':'error','messages':[['execution_interrupted',{'timestamp':2000}]]}},'cancelled'),
     (False,{'status':{'completed':True,'messages':[]},'outputs':{'10':{'images':[{'filename':'result.png','type':'output'}]}}},'completed'),
 ])
-def test_history_confirms_stop_and_keeps_completion(running, entry, expected):
+def test_tracker_confirms_stop_and_keeps_completion(running, entry, expected):
     h, row = handler('stopping')
     row['body']['cancel_requested']=True
     async def comfy(path, data=None):
         if path=='/queue':
             return {'queue_running':[[0,'comfy-a']] if running else [], 'queue_pending':[]}
         return {'comfy-a':entry} if entry else {}
-    with patch('backend.generation.owned', AsyncMock(return_value=row)), patch('backend.generation.comfy', comfy):
-        asyncio.run(HistoryHandler.get(h, 'b'*32))
-    assert h.finish.call_args.args[0]['history'][0]['body']['status']==expected
+    with patch('backend.generation.comfy', comfy):
+        asyncio.run(LocalJobTracker(h.jobs, h.settings).collect())
+    assert row['body']['status'] == expected
     for sql, _ in h.jobs.statements:
         if sql.startswith('UPDATE'):
             assert 'AND body=%s' in sql
@@ -99,9 +100,9 @@ def test_missing_history_recovers_saved_image_without_resubmitting():
         if path == '/queue': return {'queue_running': [], 'queue_pending': []}
         return {}
     response = SimpleNamespace(headers={'Content-Type': 'image/png', 'Content-Length': '1234'})
-    with patch('backend.generation.owned', AsyncMock(return_value=row)), patch('backend.generation.comfy', comfy), patch('backend.generation.AsyncHTTPClient') as client:
+    with patch('backend.generation.comfy', comfy), patch('backend.generation.AsyncHTTPClient') as client:
         client.return_value.fetch = AsyncMock(return_value=response)
-        asyncio.run(HistoryHandler.get(h, 'b'*32))
+        asyncio.run(LocalJobTracker(h.jobs, h.settings).collect())
         request = client.return_value.fetch.call_args.args[0]
         assert request.method == 'HEAD'
         assert 'a'*32 + '_00001_.png' in request.url

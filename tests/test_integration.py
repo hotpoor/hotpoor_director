@@ -543,3 +543,81 @@ def test_legacy_duplicate_is_verified_before_source_removal(service, conflicting
         with psycopg.connect(**connection_kwargs(config, DATABASES[2], admin=True)) as conn:
             conn.execute('DELETE FROM entities WHERE block_id=%s', (block_id,))
         initialize(config)
+
+
+def test_local_job_tracker_saves_results_without_a_history_request(service, monkeypatch):
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import uuid
+
+    from psycopg.types.json import Jsonb
+    from backend import generation
+    from backend.job_history import history_snapshot
+
+    config, _ = service
+    owner, project, job = (uuid.uuid4().hex for _ in range(3))
+    pending = {'queue_pending': [[0, 'prompt-fixture']], 'queue_running': []}
+    queue = pending
+    history = {}
+
+    async def comfy(url, path):
+        if path == '/queue':
+            return queue
+        if path == '/director/queue-capabilities':
+            return {'reorder': True}
+        assert path == '/history/prompt-fixture'
+        return history
+
+    monkeypatch.setattr(generation, 'comfy_at', comfy)
+
+    async def exercise(store):
+        nonlocal queue, history
+        async with store.connection() as conn:
+            await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s)', (job, Jsonb({
+                'kind': 'generation', 'owner_id': owner, 'project_id': project, 'status': 'queued',
+                'prompt_id': 'prompt-fixture', 'type': 'video', 'outputs': [],
+            })), block_id=job)
+        progress = SimpleNamespace(ensure=AsyncMock(), values={})
+        tracker = generation.LocalJobTracker(store, {'progress_tracker': progress})
+        try:
+            async with aclosing(store.editing.states(project, owner, '', include_editing=False)) as states:
+                first = await asyncio.wait_for(anext(states), 10)
+                assert first['history'][0]['body']['status'] == 'queued'
+                tracker.start()
+                queued = await asyncio.wait_for(anext(states), 10)
+                assert queued['previous'] == first['version']
+                assert queued['reorder_available']
+                assert queued['changed'][0]['body']['queue_position'] == 1
+                queue = {'queue_pending': [], 'queue_running': [[0, 'prompt-fixture']]}
+                progress.values[(owner, 'prompt-fixture')] = {'phase': 'sampling', 'value': 2, 'maximum': 4}
+                tracker.wake()
+                running = await asyncio.wait_for(anext(states), 10)
+                assert running['changed'][0]['body']['progress']['value'] == 2
+            history = {'prompt-fixture': {
+                'status': {'completed': True},
+                'outputs': {'save': {'videos': [{'filename': 'done.mp4', 'type': 'output'}]}},
+            }}
+            queue = {'queue_pending': [], 'queue_running': []}
+            tracker.wake()
+
+            async def wait_for_save():
+                while True:
+                    row = (await history_snapshot(store.shard_pools, project, owner))['history'][0]
+                    if row['body']['status'] == 'completed':
+                        return row
+                    await asyncio.sleep(.05)
+
+            completed = await asyncio.wait_for(wait_for_save(), 10)
+            assert completed['body']['outputs'][0]['filename'] == 'done.mp4'
+            assert 'queue_position' not in completed['body']
+            async with aclosing(store.editing.states(project, owner, running['version'], include_editing=False)) as resumed:
+                updated = await asyncio.wait_for(anext(resumed), 10)
+                assert updated['history'] == [completed]
+                assert updated['version'] != running['version']
+        finally:
+            await tracker.close()
+            await store.editing.close()
+
+    with entity_store(config) as run:
+        run(exercise)

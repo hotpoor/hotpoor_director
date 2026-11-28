@@ -2,6 +2,7 @@
 import asyncio
 import copy
 import json
+import logging
 import secrets
 import time
 import uuid
@@ -19,7 +20,7 @@ from backend.reference_media import prepare_reference
 from backend.comfy_settings import endpoint
 from backend.workspace import PrivateHandler, owned, ID
 from backend.inference_models import MODELS as CLOUD_MODELS, BY_ID as CLOUD_BY_ID, PROVIDER
-from backend.billing import job_cost, summarize
+from backend.job_history import ACTIVE, history_snapshot, read_rows
 
 COMFY = 'http://127.0.0.1:8188'
 MODELS = [
@@ -404,6 +405,8 @@ class GenerateHandler(PrivateHandler):
                     pass
         async with self.jobs.connection() as conn:
             row = await (await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s RETURNING *', (Jsonb(body), job_id), block_id=job_id)).fetchone()
+        if body['status'] == 'queued':
+            self.settings['local_jobs'].wake()
         self.finish(row)
 
 
@@ -428,6 +431,8 @@ class CancelGenerationHandler(PrivateHandler):
             patch = dict(status='stopping', cancel_requested=True, cancel_requested_at=time.time_ns()//1_000_000)
             async with self.jobs.connection() as conn:
                 await conn.execute("UPDATE entities SET body=body || %s WHERE block_id=%s AND body->>'status' IN ('queued','running')", (Jsonb(patch), job_id), block_id=job_id)
+        if tracker := self.settings.get('local_jobs'):
+            tracker.wake()
         self.finish(await owned(self.jobs, job_id, self.owner, 'generation'))
 
 
@@ -457,114 +462,165 @@ class QueueOrderHandler(PrivateHandler):
             raise tornado.web.HTTPError(503, reason='队列排序扩展未就绪，请确认 ComfyUI 已加载 Director Queue 扩展')
         except (OSError, ValueError):
             raise tornado.web.HTTPError(503, reason='无法读取生成队列，请稍后重试')
+        if self.settings.get('local_jobs'):
+            self.settings['local_jobs'].wake()
         self.finish({'reordered': True})
+
+
+async def reconcile_local(row, queue, tracker):
+    body = row['body']
+    prompt = body['prompt_id']
+    try:
+        entry = (await comfy_at(body.get('comfy_url', COMFY), '/history/' + prompt)).get(prompt)
+    except (HTTPClientError, OSError, ValueError):
+        body['progress'] = {'phase': 'unavailable'}
+        return
+    if not entry:
+        media = await recover_image_output(row['block_id'], body, queue)
+        if media:
+            body.update(status='completed', outputs=[media], recovered_from_output=True, elapsed_ms=None)
+            body.pop('progress', None)
+            return
+        if body.get('cancel_requested'):
+            present = queue is None or any(item[1] == prompt for item in queue.get('queue_running', []) + queue.get('queue_pending', []))
+            if present:
+                body.update(status='stopping', progress={'phase': 'stopping'})
+            else:
+                body.update(status='cancelled', elapsed_ms=time.time_ns()//1_000_000 - body.get('submitted_at', row['createtime']))
+                body.pop('progress', None)
+            return
+        progress = tracker.values.get((body['owner_id'], prompt))
+        if progress:
+            body.update(status='running', progress=progress)
+        elif queue is not None:
+            running = any(item[1] == prompt for item in queue.get('queue_running', []))
+            status = 'running' if running else 'queued'
+            body.update(status=status, progress={'phase': status})
+        else:
+            body['progress'] = {'phase': 'unavailable'}
+        return
+    outputs = []
+    for output in entry.get('outputs', {}).values():
+        for key in ('images', 'gifs', 'videos'):
+            for media in output.get(key, []):
+                if isinstance(media, dict) and media.get('filename') and media.get('type') == 'output':
+                    outputs.append({k: media.get(k, '') for k in ('filename', 'subfolder', 'type')})
+    if body.get('params', {}).get('h3_upscale', 1) > 1:
+        outputs.sort(key=lambda output: '_rtx' not in output['filename'])
+    status = entry.get('status', {})
+    if any(event == 'execution_interrupted' for event, _ in status.get('messages', [])):
+        body.update(status='cancelled', outputs=[])
+    elif status.get('status_str') == 'error':
+        body.update(status='failed', outputs=outputs, error='生成失败，请查看 ComfyUI 错误信息')
+        for event, detail in status.get('messages', []):
+            if event == 'execution_error':
+                body['error'] = str(detail.get('exception_message', body['error']))[:1500]
+    elif status.get('completed'):
+        body.update(status='completed' if outputs else 'failed', outputs=outputs)
+        if not outputs:
+            body['error'] = '任务完成但没有返回媒体文件'
+    else:
+        return
+    timestamps = {event: detail.get('timestamp') for event, detail in status.get('messages', [])}
+    start, end = timestamps.get('execution_start'), timestamps.get('execution_success') or timestamps.get('execution_interrupted') or timestamps.get('execution_error')
+    body['elapsed_ms'] = end - start if start is not None and end is not None else None
+    body.pop('progress', None)
+
+
+class LocalJobTracker:
+    """Reconcile active local jobs even when no browser is connected."""
+    def __init__(self, entities, settings):
+        self.entities = entities
+        self.settings = settings
+        self.changed = asyncio.Event()
+        self.task = None
+        self.capability = (None, False, 0)
+
+    def start(self):
+        self.task = asyncio.create_task(self.run())
+
+    def wake(self):
+        self.changed.set()
+
+    async def close(self):
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+    async def reorder_supported(self, url):
+        cached, reorder, until = self.capability
+        if cached == url and time.monotonic() < until:
+            return reorder
+        try:
+            reorder = bool((await asyncio.wait_for(comfy_at(url, '/director/queue-capabilities'), 3)).get('reorder'))
+        except (HTTPClientError, OSError, ValueError, asyncio.TimeoutError):
+            reorder = False
+        self.capability = (url, reorder, time.monotonic() + 10)
+        return reorder
+
+    async def collect(self):
+        rows = await read_rows(self.entities.shard_pools,
+            "body->>'provider' IS DISTINCT FROM %s AND body->>'status'=ANY(%s) AND body->>'prompt_id' IS NOT NULL",
+            (PROVIDER, list(ACTIVE)))
+        if not rows:
+            return False
+        tracker = self.settings['progress_tracker']
+        current_url = endpoint(self.settings)
+        queues = {}
+        for url in {row['body'].get('comfy_url', COMFY) for row in rows}:
+            try:
+                queues[url] = await comfy_at(url, '/queue')
+            except (HTTPClientError, OSError, ValueError):
+                queues[url] = None
+        for owner in {row['body']['owner_id'] for row in rows if row['body'].get('comfy_url', COMFY) == current_url}:
+            await tracker.ensure(owner)
+        pending = sorted((queues.get(current_url) or {}).get('queue_pending', []))
+        positions = {item[1]: index for index, item in enumerate(pending, start=1)}
+        reorder = await self.reorder_supported(current_url) if pending else False
+        updates = []
+        for row in rows:
+            body = row['body']
+            original = copy.deepcopy(body)
+            url = body.get('comfy_url', COMFY)
+            await reconcile_local(row, queues[url], tracker)
+            position = positions.get(body['prompt_id']) if body['status'] == 'queued' and url == current_url else None
+            if position:
+                body['queue_position'] = position
+                body['queue_reorder'] = reorder
+            else:
+                body.pop('queue_position', None)
+                body.pop('queue_reorder', None)
+            if body != original:
+                updates.append((row['block_id'], body, original))
+        if updates:
+            async with self.entities.connection() as conn:
+                for job_id, body, original in updates:
+                    await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s AND body=%s',
+                                       (Jsonb(body), job_id, Jsonb(original)), block_id=job_id)
+        return True
+
+    async def run(self):
+        while True:
+            self.changed.clear()
+            try:
+                active = await self.collect()
+            except Exception:
+                logging.getLogger(__name__).exception('Could not reconcile local Director jobs')
+                await asyncio.sleep(2)
+                continue
+            if not active:
+                await self.changed.wait()
+                continue
+            try:
+                await asyncio.wait_for(self.changed.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                pass
 
 
 class HistoryHandler(PrivateHandler):
     async def get(self, project_id):
         await owned(self.projects, project_id, self.owner, 'project')
-        async with self.jobs.connection() as conn:
-            rows = await (await conn.scan("SELECT * FROM entities WHERE body->>'kind'='generation' AND body->>'owner_id'=%s AND body->>'project_id'=%s ORDER BY createtime DESC", (self.owner, project_id), order_by='createtime')).fetchall()
-        tracker = self.settings['progress_tracker']
-        active = any(r['body'].get('provider') != PROVIDER and r['body']['status'] in ('queued', 'running', 'stopping') for r in rows)
-        queue = None
-        if active:
-            await tracker.ensure(self.owner)
-            try:
-                queue = await comfy_at(endpoint(self.settings), '/queue')
-            except (HTTPClientError, OSError, ValueError):
-                pass
-        for row in rows:
-            body = row['body']
-            if body.get('provider') == PROVIDER:
-                continue
-            original = copy.deepcopy(body)
-            if body['status'] not in ('queued', 'running', 'stopping') or not body.get('prompt_id'):
-                continue
-            try:
-                entry = (await comfy_at(body.get('comfy_url', COMFY), '/history/' + body['prompt_id'])).get(body['prompt_id'])
-            except (HTTPClientError, OSError, ValueError):
-                body['progress'] = {'phase': 'unavailable'}
-                continue
-            if not entry:
-                recovery_queue = queue
-                if body.get('comfy_url', COMFY) != endpoint(self.settings):
-                    try:
-                        recovery_queue = await comfy_at(body['comfy_url'], '/queue')
-                    except (HTTPClientError, OSError, ValueError):
-                        recovery_queue = None
-                media = await recover_image_output(row['block_id'], body, recovery_queue)
-                if media:
-                    body.update(status='completed', outputs=[media], recovered_from_output=True, elapsed_ms=None)
-                    body.pop('progress', None)
-                    async with self.jobs.connection() as conn:
-                        updated = await (await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s AND body=%s RETURNING *', (Jsonb(body), row['block_id'], Jsonb(original)), block_id=row['block_id'])).fetchone()
-                    if not updated:
-                        row.update(await owned(self.jobs, row['block_id'], self.owner, 'generation'))
-                    continue
-            if not entry and body.get('cancel_requested'):
-                present = queue is None or any(item[1] == body['prompt_id'] for item in queue.get('queue_running', []) + queue.get('queue_pending', []))
-                if present:
-                    body.update(status='stopping', progress={'phase': 'stopping'})
-                    continue
-                body.update(status='cancelled', elapsed_ms=time.time_ns()//1_000_000 - body.get('submitted_at', row['createtime']))
-                async with self.jobs.connection() as conn:
-                    updated = await (await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s AND body=%s RETURNING *', (Jsonb(body), row['block_id'], Jsonb(original)), block_id=row['block_id'])).fetchone()
-                if not updated:
-                    row.update(await owned(self.jobs, row['block_id'], self.owner, 'generation'))
-                continue
-            if not entry:
-                progress = tracker.values.get((self.owner, body['prompt_id']))
-                if progress:
-                    body.update(status='running', progress=progress)
-                elif queue is not None:
-                    running = any(item[1] == body['prompt_id'] for item in queue.get('queue_running', []))
-                    body.update(status='running' if running else 'queued', progress={'phase': 'running' if running else 'queued'})
-                else:
-                    body['progress'] = {'phase': 'unavailable'}
-                continue
-            outputs = []
-            for output in entry.get('outputs', {}).values():
-                for key in ('images', 'gifs', 'videos'):
-                    for media in output.get(key, []):
-                        if isinstance(media, dict) and media.get('filename') and media.get('type') == 'output':
-                            outputs.append({k: media.get(k, '') for k in ('filename', 'subfolder', 'type')})
-            if body.get('params', {}).get('h3_upscale', 1) > 1:
-                outputs.sort(key=lambda output: '_rtx' not in output['filename'])
-            status = entry.get('status', {})
-            if any(event == 'execution_interrupted' for event, _ in status.get('messages', [])):
-                body.update(status='cancelled', outputs=[])
-            elif status.get('status_str') == 'error':
-                body.update(status='failed', outputs=outputs, error='生成失败，请查看 ComfyUI 错误信息')
-                for event, detail in status.get('messages', []):
-                    if event == 'execution_error':
-                        body['error'] = str(detail.get('exception_message', body['error']))[:1500]
-            elif status.get('completed'):
-                body.update(status='completed' if outputs else 'failed', outputs=outputs)
-                if not outputs:
-                    body['error'] = '任务完成但没有返回媒体文件'
-            else:
-                continue
-            timestamps = {event: detail.get('timestamp') for event, detail in status.get('messages', [])}
-            start, end = timestamps.get('execution_start'), timestamps.get('execution_success') or timestamps.get('execution_interrupted') or timestamps.get('execution_error')
-            body['elapsed_ms'] = end - start if start is not None and end is not None else None
-            async with self.jobs.connection() as conn:
-                updated = await (await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s AND body=%s RETURNING *', (Jsonb(body), row['block_id'], Jsonb(original)), block_id=row['block_id'])).fetchone()
-            if not updated:
-                row.update(await owned(self.jobs, row['block_id'], self.owner, 'generation'))
-        pending_ids = [item[1] for item in sorted((queue or {}).get('queue_pending', []))]
-        positions = {prompt: i+1 for i, prompt in enumerate(pending_ids)}
-        for row in rows:
-            row['body']['queue_position'] = positions.get(row['body'].get('prompt_id')) if row['body'].get('comfy_url', COMFY) == endpoint(self.settings) else None
-        try:
-            reorder_available = bool((await asyncio.wait_for(comfy_at(endpoint(self.settings), '/director/queue-capabilities'), 3)).get('reorder')) if any(r['body'].get('provider') != PROVIDER for r in rows) else False
-        except (HTTPClientError, OSError, ValueError, asyncio.TimeoutError):
-            reorder_available = False
-        for row in rows:
-            cost = job_cost(row['body'])
-            if cost:
-                row['body']['cost'] = cost
-        self.finish({'history': rows, 'summary': summarize(rows), 'reorder_available': reorder_available})
+        self.finish(await history_snapshot(self.jobs.shard_pools, project_id, self.owner))
 
 
 class OutputHandler(PrivateHandler):

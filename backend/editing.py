@@ -99,7 +99,8 @@ def socket_class():
 
         async def send_states(self, project_id):
             try:
-                async with aclosing(self.events.states(project_id, self.owner)) as states:
+                job_version = self.get_query_argument('jobs_version', None)
+                async with aclosing(self.events.states(project_id, self.owner, job_version)) as states:
                     async for state in states:
                         user = await self.session_user()
                         if not user or user['user_id'] != self.owner:

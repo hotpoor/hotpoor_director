@@ -401,6 +401,59 @@ def test_editing_socket_pushes_project_state_and_checks_member_access(gateway):
         assert revoked.value.code == 4404
 
 
+def test_job_socket_projects_deltas_and_catches_up_after_reconnect(gateway):
+    from psycopg.types.json import Jsonb
+    from starlette.websockets import WebSocketDisconnect
+    import director
+
+    client, _, users = gateway
+    owner, member = users
+    login(client, owner)
+    root = '/hotpoor/director/api/'
+    pid = client.post(root + 'projects', json={'title': 'Job updates'}).json()['block_id']
+    private = client.post(root + 'projects', json={'title': 'Other project'}).json()['block_id']
+    collaboration = root + 'collaboration/' + pid
+    assert client.post(collaboration + '/members', json={'login': member['login'], 'role': 'viewer'}).status_code == 200
+    link = client.post(collaboration + '/links', json={'label': 'Read only', 'expires_at': None}).json()['token']
+    path = root + 'live-editing/' + pid + '?jobs_version='
+    job = uuid.uuid4().hex
+
+    async def update(status):
+        async with director.runtime.entities.connection() as conn:
+            await conn.execute('INSERT INTO entities(block_id, body) VALUES (%s,%s) ON CONFLICT (block_id) '
+                               'DO UPDATE SET body=EXCLUDED.body', (job, Jsonb({
+                                   'kind': 'generation', 'owner_id': owner['user_id'], 'project_id': pid,
+                                   'provider': 'service-inference', 'type': 'video', 'status': status,
+                                   'outputs': [{'url': '/api/outputs/' + job + '/0'}] if status == 'completed' else [],
+                               })), block_id=job)
+
+    login(client, member)
+    with client.websocket_connect(path) as websocket:
+        assert websocket.receive_json()['revision'] == 1
+        initial = websocket.receive_json()
+        assert initial['type'] == 'jobs' and initial['history'] == []
+        client.portal.call(update, 'running')
+        delta = websocket.receive_json()
+        assert delta['previous'] == initial['version']
+        assert delta['removed'] == []
+        assert delta['changed'][0]['body']['status'] == 'running'
+    client.portal.call(update, 'completed')
+    with client.websocket_connect(path + delta['version']) as websocket:
+        assert websocket.receive_json()['revision'] == 1
+        restored = websocket.receive_json()
+        assert restored['version'] != delta['version']
+        item = restored['history'][0]['body']
+        assert item['status'] == 'completed'
+        assert item['outputs'][0]['url'] == root + 'outputs/' + job + '/0'
+
+    client.cookies.clear()
+    with client.websocket_connect(path + '&share=' + link) as websocket:
+        assert websocket.receive_json()['type'] == 'jobs'
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(root + 'live-editing/' + private + '?jobs_version=&share=' + link):
+            pass
+
+
 def test_project_membership_roles_links_and_revocation(gateway):
     c, app, users = gateway
     login(c, users[0]); project=c.post('/hotpoor/director/api/projects',json={'title':'共享测试'}).json(); pid=project['block_id']

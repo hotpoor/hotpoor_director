@@ -4,7 +4,7 @@
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const uid = () => crypto.randomUUID().replaceAll('-', '');
   const date = v => new Date(v).toLocaleString('zh-CN', {hour12:false});
-  const state = {user:null, projects:[], project:null, models:[], history:[], version:0, saved:0, saving:null, timer:null, polling:null, base:null, conflict:false};
+  const state = {user:null, projects:[], project:null, models:[], history:[], version:0, saved:0, saving:null, timer:null, base:null, conflict:false};
   const stoppingJobs = new Set();
   let reorderAvailable=false, queueMoving=false, queueDrag=null;
   let elapsedTicker = null, wireDrag = null, keyboardPort = null;
@@ -123,7 +123,6 @@
   async function dashboard() {
     if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');
     await save();
-    clearTimeout(state.polling);
     cancelBoxImport();
     state.project = null;
     window.dispatchEvent(new Event('director-project-closed'));
@@ -151,11 +150,11 @@
         modelError = error.message;
       }
     }
-    state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = [];spending.close();$('#spending-notice').textContent='';
+    state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = []; reorderAvailable=false;spending.close();$('#spending-notice').textContent='';
     updateProjectUrl(project.block_id);
     copyProjectId.title = project.block_id;
     $('#dashboard').hidden = true; $('#editor').hidden = false; $('#project-title').textContent = project.body.title;
-    saveLabel('已保存'); tell(modelError || state.modelError || ''); renderCanvas(); renderQueue(); window.dispatchEvent(new Event('director-project-opened')); await pollHistory();
+    saveLabel('已保存'); tell(modelError || state.modelError || ''); renderCanvas(); renderQueue(); window.dispatchEvent(new Event('director-project-opened'));
   }
   function openDialog(edit = false) {
     editing = edit; const body = edit ? state.project.body : {title:'',subtitle:'',description:'',covers:[]};
@@ -730,22 +729,48 @@
     scroller.scrollTop = scrollTop;
     el.querySelector('.history-details').scrollTop = detailScroll;
   }
-  async function pollHistory() {
-    clearTimeout(state.polling);
-    const projectId = state.project?.block_id; if (!projectId) return;
-    try {
-      const response = await request('/api/projects/'+projectId+'/history');
-      const rows = response.history;
-      reorderAvailable=!!response.reorder_available;
-      if (state.project?.block_id !== projectId) return;
-      if (JSON.stringify(rows)!==JSON.stringify(state.history)) {
-        const stable = list => JSON.stringify(list.map(row=>({...row,body:{...row.body,progress:undefined}})));
-        const progressOnly = stable(rows)===stable(state.history);
-        state.history=rows;for(const card of cards())renderResults(card,progressOnly);if(!progressOnly){renderLibraries();window.dispatchEvent(new Event('director-materials-ready'));}
-      }
-      renderQueue();renderSpending();
-    } catch(error) {tell(error.message);}
-    if(state.project?.block_id===projectId)state.polling=setTimeout(pollHistory,state.history.some(h=>['submitting','queued','running','stopping'].includes(h.body.status))?1000:5000);
+  function completedMedia(rows) {
+    return rows.filter(({body})=>body.status==='completed'&&body.outputs.length)
+      .map(({block_id,createtime,body})=>[block_id,createtime,body.card_id,body.type,body.model,body.outputs]);
+  }
+  function historyByCard(rows) {
+    const byCard = new Map();
+    for(const row of rows){
+      const id=row.body.card_id;
+      if(!byCard.has(id))byCard.set(id,[]);
+      byCard.get(id).push(row);
+    }
+    return byCard;
+  }
+  function resultHistory(rows) {
+    return rows.map(({updatetime,body:{progress,queue_position,cost_checked_at,...body},...row})=>({...row,body}));
+  }
+  function applyHistory(rows, selectedCard) {
+    const previous=state.history;
+    const oldByCard=historyByCard(previous),newByCard=historyByCard(rows);
+    state.history=rows;
+    for(const card of cards()){
+      const before=oldByCard.get(card.id)||[],after=newByCard.get(card.id)||[];
+      if(card!==selectedCard&&JSON.stringify(before)===JSON.stringify(after))continue;
+      const progressOnly=card!==selectedCard&&JSON.stringify(resultHistory(before))===JSON.stringify(resultHistory(after));
+      renderResults(card,progressOnly);
+    }
+    if(JSON.stringify(completedMedia(previous))!==JSON.stringify(completedMedia(rows))){
+      renderLibraries();
+      window.dispatchEvent(new Event('director-materials-ready'));
+    }
+  }
+  function receiveJobHistory(update) {
+    let rows=update.history;
+    if(!rows){
+      const history=new Map(state.history.map(row=>[row.block_id,row]));
+      for(const id of update.removed)history.delete(id);
+      for(const row of update.changed)history.set(row.block_id,row);
+      rows=[...history.values()].sort((a,b)=>b.createtime-a.createtime||b.block_id.localeCompare(a.block_id));
+    }
+    reorderAvailable=!!update.reorder_available;
+    if(JSON.stringify(rows)!==JSON.stringify(state.history))applyHistory(rows);
+    renderQueue();renderSpending();
   }
   function costText(body){return body.cost ? `${body.cost.currency} ${body.cost.amount}（${body.cost.source==='provider_log'?'控制台账单':'服务返回'}）` : body.provider==='service-inference'?'费用未提供':'本地生成 · 未统计电费/设备成本';}
   function costTotals(rows){
@@ -757,14 +782,14 @@
   spending.innerHTML='<div class="dialog-heading"><h2>历史生成 · 费用汇总</h2><button class="quiet spending-close" aria-label="关闭">✕</button></div><p>当前项目全部生成记录，包含已隐藏结果和已移除卡片的历史。按币种分别汇总服务返回的费用；未提供费用的记录不计为零元。本地生成的电费和设备成本未统计。</p><div class="spending-actions"><a href="https://console.service-inference.ai/logs" target="_blank" rel="noopener">打开服务商日志</a><button class="quiet" id="spending-import">导入费用账单</button><input hidden type="file" id="spending-file" accept=".ndjson,.jsonl"><small>在控制台「下载 → NDJSON」，按视频任务 ID 精确回填费用；新图片按请求 ID 匹配。</small></div><div class="spending-filters"><label>查询<input id="spending-search" placeholder="模型、Key、提示词、任务 ID"></label><label>类型<select id="spending-type"><option value="">全部</option><option value="video">视频</option><option value="image">图片</option></select></label><label>状态<select id="spending-status"><option value="">全部</option><option value="completed">已完成</option><option value="failed">失败</option><option value="running">生成中</option><option value="queued">排队中</option><option value="submitting">提交中</option><option value="cancelled">已停止</option></select></label><label>开始日期<input type="date" id="spending-from"></label><label>结束日期<input type="date" id="spending-to"></label></div><p id="spending-summary" aria-live="polite"></p><div id="spending-models"></div><div class="spending-table"><table><thead><tr><th>创建时间</th><th>模型 / Key</th><th>状态 / 参数</th><th>费用</th><th>操作</th></tr></thead><tbody id="spending-rows"></tbody></table></div><p id="spending-notice" role="status"></p>';
   $('#studio').append(spending);
   const spendingButton=document.createElement('button');spendingButton.className='quiet';spendingButton.textContent='生成记录 / 费用汇总';$('.canvas-bottom').prepend(spendingButton);
-  spendingButton.onclick=async()=>{spending.showModal();renderSpending();await pollHistory();};
+  spendingButton.onclick=()=>{spending.showModal();renderSpending();};
   spending.querySelector('.spending-close').onclick=()=>spending.close();
   $('#spending-import').onclick=()=>$('#spending-file').click();
   $('#spending-file').onchange=async event=>{
     const file=event.target.files[0];event.target.value='';if(!file)return;
     const projectId=state.project?.block_id;if(!projectId)return;
     const button=$('#spending-import');button.disabled=true;
-    try{if(file.size>5*1024*1024)throw Error('账单文件需小于 5 MB');const r=await request(`/api/projects/${projectId}/cost-import`,{text:await file.text()});if(state.project?.block_id!==projectId)return;$('#spending-notice').textContent=r.message;await pollHistory();}
+    try{if(file.size>5*1024*1024)throw Error('账单文件需小于 5 MB');const r=await request(`/api/projects/${projectId}/cost-import`,{text:await file.text()});if(state.project?.block_id!==projectId)return;$('#spending-notice').textContent=r.message;}
     catch(error){if(state.project?.block_id===projectId)$('#spending-notice').textContent=error.message;}
     finally{button.disabled=false;}
   };
@@ -815,14 +840,14 @@
     queueMoving=true;renderQueue();
     try{await request('/api/projects/'+state.project.block_id+'/queue-order',{order,previous});tell('执行顺序已更新');}
     catch(error){tell(error.message);}
-    finally{queueMoving=false;await pollHistory();renderQueue();}
+    finally{queueMoving=false;renderQueue();}
   }
   $('#queue-items').onclick=async event=>{
     const button=event.target.closest('button');if(!button||button.disabled)return;
     if(button.dataset.locateCard){const card=cardById(button.dataset.locateCard);if(!card)return;const v=state.project.body.canvas.viewport;
       v.zoom=Math.min(1,Math.max(.15,($('#canvas').clientWidth-60)/card.w,0));v.x=30-card.x*v.zoom;v.y=30-card.y*v.zoom;transform();changed();return;}
     if(button.dataset.queueStop){const id=button.dataset.queueStop;if(stoppingJobs.has(id))return;stoppingJobs.add(id);renderQueue();
-      try{await request('/api/generations/'+id+'/cancel',{});await pollHistory();}catch(error){tell(error.message);}finally{stoppingJobs.delete(id);renderQueue();}return;}
+      try{await request('/api/generations/'+id+'/cancel',{});}catch(error){tell(error.message);}finally{stoppingJobs.delete(id);renderQueue();}return;}
     const id=button.dataset.queueUp||button.dataset.queueDown,order=pendingQueue(),index=order.indexOf(id);
     if(index>=0)await moveQueue(id,order[index+(button.dataset.queueUp?-1:1)]);
   };
@@ -950,7 +975,7 @@
     if(button.dataset.cancelJob){
       const id=button.dataset.cancelJob;if(stoppingJobs.has(id))return;
       stoppingJobs.add(id);renderResults(card,true);
-      try{await request('/api/generations/'+id+'/cancel',{});await pollHistory();}
+      try{await request('/api/generations/'+id+'/cancel',{});}
       catch(error){tell(error.message);}
       finally{stoppingJobs.delete(id);if(state.project&&cardById(card.id))renderResults(card,true);}
       return;
@@ -971,7 +996,7 @@
       const dimensionError=updateSizeFeedback(card);if(dimensionError){el.querySelector('.size-help').scrollIntoView({block:'center'});tell(dimensionError);return;}
       button.disabled=true;const feedback=el.querySelector('.card-feedback');feedback.textContent='保存并提交…';
       const projectId=state.project.block_id, outputStorage=window.directorCloud||$('#asset-import-mode').value==='cloud'?'cloud':'local';
-      try{await save();const row=await request(`/api/projects/${projectId}/generate`,{...structuredClone(draft(card)),card_id:card.id,credential_id:card.credential_id,mode:card.mode,request_id:uid(),output_storage:outputStorage});if(state.project?.block_id!==projectId)return;state.history.unshift(row);card.selected=row.block_id;changed();renderResults(card);feedback.textContent=row.body.error||(row.body.provider==='service-inference'?`已使用 AK「${row.body.credential_name||'原有 Key'}」提交到云端；结果会自动保存到${row.body.output_storage==='cloud'?'云存储'+(row.body.storage_profile_name?'（'+row.body.storage_profile_name+'）':''):'本机'}。`:'已提交到本地 ComfyUI，结果会自动出现。');}
+      try{await save();const row=await request(`/api/projects/${projectId}/generate`,{...structuredClone(draft(card)),card_id:card.id,credential_id:card.credential_id,mode:card.mode,request_id:uid(),output_storage:outputStorage});if(state.project?.block_id!==projectId)return;card.selected=row.block_id;changed();const exists=state.history.some(item=>item.block_id===row.block_id);applyHistory(exists?state.history:[row,...state.history],card);renderQueue();feedback.textContent=row.body.error||(row.body.provider==='service-inference'?`已使用 AK「${row.body.credential_name||'原有 Key'}」提交到云端；结果会自动保存到${row.body.output_storage==='cloud'?'云存储'+(row.body.storage_profile_name?'（'+row.body.storage_profile_name+'）':''):'本机'}。`:'已提交到本地 ComfyUI，结果会自动出现。');}
       catch(error){feedback.textContent=error.message;}finally{button.disabled=false;}
     }
   });
@@ -1258,7 +1283,7 @@
       cards().push(card);const el=document.createElement('article');el.className='generation-card';el.dataset.card=card.id;$('#canvas-world').append(el);renderCard(card);changed();$('#canvas-empty').hidden=true;await save();
     },
     changed, describeMedia, cardName, materials:()=>state.project ? commentMaterials() : [],
-    save, openProject, refreshProject, busy:()=>!!(drag||wireDrag||boxImport||uploading||importing||window.directorComments?.busy()||[...(window.directorTimeline?.instances.values()||[])].some(i=>i.busy())), dirty:()=>state.version!==state.saved, currentProject:()=>state.project,
+    save, openProject, refreshProject, receiveJobHistory, busy:()=>!!(drag||wireDrag||boxImport||uploading||importing||window.directorComments?.busy()||[...(window.directorTimeline?.instances.values()||[])].some(i=>i.busy())), dirty:()=>state.version!==state.saved, currentProject:()=>state.project,
     async refreshModels(){const project=state.project;const data=await request(modelPath(project));if(state.project!==project)return;applyModels(data);if(data.model_error)tell(data.model_error);if(project)renderCanvas();},
     async enter(user) {
       state.user = user;
@@ -1277,6 +1302,6 @@
         await dashboard();
       } catch (error) { tell(error.message); }
     },
-    leave(){cancelBoxImport();clearTimeout(state.polling);clearTimeout(state.timer);state.user=null;state.project=null;window.dispatchEvent(new Event('director-project-closed'));updateElapsedClocks();state.version=state.saved=0;$('#studio').hidden=true;document.body.classList.remove('studio-active');}
+    leave(){cancelBoxImport();clearTimeout(state.timer);state.user=null;state.project=null;window.dispatchEvent(new Event('director-project-closed'));updateElapsedClocks();state.version=state.saved=0;$('#studio').hidden=true;document.body.classList.remove('studio-active');}
   };
 })();

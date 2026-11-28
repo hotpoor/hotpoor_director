@@ -77,12 +77,12 @@ class EntityStore:
                                 for conn in connections:
                                     await conn.close()
                                 raise
-                        if tx.editing_projects:
+                        if tx.editing_topics:
                             # NOTIFY belongs on the index connection after shard commits.
                             # PostgreSQL cannot prepare a shard transaction containing NOTIFY.
                             try:
                                 await index.execute('SELECT pg_notify(%s, id) FROM unnest(%s::text[]) AS ids(id)',
-                                                    (CHANNEL, sorted(tx.editing_projects)))
+                                                    (CHANNEL, sorted(tx.editing_topics)))
                                 await index.commit()
                             except Error:
                                 logger.warning('Could not notify Director editing listeners', exc_info=True)
@@ -115,7 +115,7 @@ class EntityTransaction:
         self.connections = connections
         self.used = set()
         self.writes = False
-        self.editing_projects = set()
+        self.editing_topics = set()
         self.identifier = PREFIX + uuid.uuid4().hex
 
     async def _connection(self, number):
@@ -138,9 +138,13 @@ class EntityTransaction:
             old, new = (before or {}).get('body'), (after or {}).get('body')
             body = new or old or {}
             if old != new and body.get('kind') == 'project':
-                self.editing_projects.add(block_id)
+                self.editing_topics.add(block_id)
             elif old != new and body.get('kind') == 'edit_presence':
-                self.editing_projects.add(body['project_id'])
+                self.editing_topics.add(body['project_id'])
+            elif old != new and body.get('kind') == 'generation':
+                for job in (old, new):
+                    if job and job.get('project_id'):
+                        self.editing_topics.add('jobs:' + job['project_id'])
             if old != new and body.get('kind') in ('project', 'chat', 'chat_pack', 'generation', 'asset', 'cloud_upload'):
                 event_id = uuid.uuid4().hex
                 # Audit and entity are always written to the same shard/transaction.

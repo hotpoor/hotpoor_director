@@ -45,7 +45,9 @@ app.whenReady().then(async()=>{
       await js(`document.querySelector('[data-card="${cardId}"] [data-field=model]').focus();directorEditing.claim('card:${cardId}');`);
       await wait(`directorEditing.held().includes('card:${cardId}') && directorEditing.locks()['card:${cardId}']?.client===directorEditing.client`);
       await js(`(()=>{
-        const card=document.querySelector('[data-card="${cardId}"]'),credential=card.querySelector('[data-credential]');
+        const card=document.querySelector('[data-card="${cardId}"]'),source=card.querySelector('[data-model-source]');
+        source.value='cloud';source.dispatchEvent(new Event('change',{bubbles:true}));
+        const credential=card.querySelector('[data-credential]');
         credential.value='${klingKey}';if(!credential.value)throw Error('Kling credential is missing');
         credential.dispatchEvent(new Event('change',{bubbles:true}));
         const select=card.querySelector('[data-field=model]');select.value='si:kling-4.0-cn';
@@ -56,16 +58,12 @@ app.whenReady().then(async()=>{
         }
         card.querySelector('[data-field=kling_hdr]').click();card.querySelector('.generate').click();
       })()`);
-      const project=await js("smokeApi('/api/projects').then(r=>r.projects[0])");
-      await wait(`(async()=>{
-        const history=await smokeApi('/api/projects/${project.block_id}/history');
-        const job=history.history.find(h=>h.body.model==='si:kling-4.0-cn');
-        const feedback=document.querySelector('[data-card="${cardId}"] .card-feedback')?.textContent;
-        if(job?.body.status==='failed')throw Error(job.body.error);
-        if(!job&&feedback&&feedback!=='保存并提交…')throw Error(feedback);
-        return job?.body.status==='completed'&&job.body.usage.output_duration==='10';
-      })()`);
-      console.log('Kling CN UI verified: model selection, reference video, HDR, polling and video archive.');
+      await wait(`!!document.querySelector('[data-card="${cardId}"] .result-stage video')`);
+      const project=await js("directorStudio.currentProject().block_id");
+      const history=await js(`smokeApi('/api/projects/${project}/history')`);
+      const job=history.history.find(h=>h.body.model==='si:kling-4.0-cn');
+      if(job?.body.status!=='completed'||job.body.usage.output_duration!=='10')throw Error('Kling video job was not saved');
+      console.log('Kling CN UI verified: model selection, reference video, HDR, WebSocket result and video archive.');
       win.destroy();
       return;
     }
