@@ -360,7 +360,7 @@ def workspace_routes():
     from backend.dialogue_files import DialogueUploadHandler, DialogueFileHandler
     from backend.dialogue import (DialogueModelsHandler, DialoguesHandler, DialogueHandler,
                                   DialogueCategoriesHandler, DialogueCategoryHandler)
-    from backend.editing import handler_class
+    from backend.editing import handler_class, socket_class
     EditingHandler = handler_class()
     from backend.management import ManagementSettingsHandler, ManagementTestHandler, ManagementReportHandler
     from backend.comments import CreateChatHandler, ChatHandler, ChatMessagesHandler, ChatMaterialsHandler
@@ -405,6 +405,7 @@ def workspace_routes():
         (r'/api/projects/([0-9a-f]{32})/models', ModelsHandler),
         (r'/api/settings/comfyui', ComfySettingsHandler), (r'/api/settings/comfyui/test', ComfyTestHandler),
         (r'/api/projects/([0-9a-f]{32})/editing', EditingHandler),
+        (r'/api/live-editing/([0-9a-f]{32})', socket_class()),
         (r'/api/projects', ProjectsHandler), (r'/api/projects/([0-9a-f]{32})', ProjectHandler),
         (r'/api/assets/cloud', CloudAssetHandler), (r'/api/assets', UploadHandler), (r'/api/assets/([0-9a-f]{32})', AssetHandler),
         (r'/api/generations/([0-9a-f]{32})/cancel', CancelGenerationHandler),

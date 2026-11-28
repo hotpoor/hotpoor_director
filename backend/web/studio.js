@@ -110,12 +110,15 @@
     window.dispatchEvent(new CustomEvent('director-project-updated',{detail:{before:old,after:merged}}));
   }
   async function refreshProject() {
-    const project=state.project;if(!project||state.saving||state.conflict)return;
+    const project=state.project;if(!project||state.conflict)return null;
+    if(state.saving)return false;
     const remote=await request('/api/projects/'+project.block_id);
-    if(state.project!==project||state.saving||state.conflict)return;
-    if(remote.body.revision===state.base?.revision)return;
+    if(state.project!==project||state.conflict)return null;
+    if(state.saving)return false;
+    if((remote.body.revision||1)<=(state.base?.revision||1))return true;
     try{applyRemote(remote);state.base=structuredClone(remote.body);saveLabel(state.version===state.saved?'已实时同步 · '+new Date().toLocaleTimeString('zh-CN'):'未保存…');}
     catch(error){state.conflict=true;saveLabel('编辑冲突 · 草稿已保留');tell(error.message);throw error;}
+    return true;
   }
   async function dashboard() {
     if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');
@@ -123,6 +126,7 @@
     clearTimeout(state.polling);
     cancelBoxImport();
     state.project = null;
+    window.dispatchEvent(new Event('director-project-closed'));
     updateProjectUrl(null);
     updateElapsedClocks();
     $('#editor').hidden = true; $('#dashboard').hidden = false;
@@ -1273,6 +1277,6 @@
         await dashboard();
       } catch (error) { tell(error.message); }
     },
-    leave(){cancelBoxImport();clearTimeout(state.polling);clearTimeout(state.timer);state.user=null;state.project=null;updateElapsedClocks();state.version=state.saved=0;$('#studio').hidden=true;document.body.classList.remove('studio-active');}
+    leave(){cancelBoxImport();clearTimeout(state.polling);clearTimeout(state.timer);state.user=null;state.project=null;window.dispatchEvent(new Event('director-project-closed'));updateElapsedClocks();state.version=state.saved=0;$('#studio').hidden=true;document.body.classList.remove('studio-active');}
   };
 })();

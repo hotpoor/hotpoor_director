@@ -85,6 +85,9 @@ async def run(args):
     finally:
         if server:
             server.stop()
+        if app:
+            await app.settings['entities'].editing.close()
+        if server:
             await server.close_all_connections()
         if app:
             from backend.dialogue import close_dialogues

@@ -13,12 +13,31 @@ app.whenReady().then(async()=>{
   const a=create(),b=create(),js=(w,code)=>w.webContents.executeJavaScript(code,true);
   const wait=async(w,code)=>{for(let n=0;n<200;n++){if(await js(w,code))return;await new Promise(r=>setTimeout(r,100));}throw Error('Timeout '+code+'; '+await js(w,"document.querySelector('#live-status').textContent+' / '+document.querySelector('#studio-message').textContent"));};
   const api=`window.api=async(url,body)=>{const r=await fetch(url,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok)throw Error(await r.text());return r.json()};void 0;`;
+  const observe=`(()=>{
+    const fetchRequest=window.fetch, Socket=window.WebSocket;
+    window.editingRequests=[];
+    window.fetch=(url, options)=>{
+      const pathname=new URL(url,location.href).pathname;
+      if(pathname.startsWith('/api/projects/'))editingRequests.push([pathname,options?.method||'GET']);
+      return fetchRequest(url,options);
+    };
+    window.WebSocket=class extends Socket {
+      constructor(url) {
+        super(url);
+        if(new URL(url).pathname.startsWith('/api/live-editing/')){
+          window.editingSocket=this;
+          this.addEventListener('open',()=>{if(window.blockEditingSocket)this.close();});
+        }
+      }
+    };
+  })()`;
   await a.webContents.session.cookies.set({url:origin,name:'director_bootstrap',value:'sync-ui-fixture',httpOnly:true,path:'/',sameSite:'strict'});
-  await a.loadURL(origin);await js(a,api);
+  await a.loadURL(origin);await js(a,api);await js(a,observe);
   await js(a,`(async()=>{await api('/api/setup',{login:'collaborator',password:'test-live-password-123'});await api('/api/login',{login:'collaborator',password:'test-live-password-123'});await directorStudio.enter(await api('/api/me'));const p=await api('/api/projects',{title:'Live shared project'});await directorStudio.openProject(p.block_id);document.querySelector('#add-image').click();document.querySelector('#add-image').click();await directorStudio.save();})()`);
   const id=await js(a,'directorStudio.currentProject().block_id');
-  await b.loadURL(origin);await js(b,api);await js(b,`directorStudio.openProject('${id}')`);
+  await b.loadURL(origin);await js(b,api);await js(b,observe);await js(b,`directorStudio.openProject('${id}')`);
   await wait(a,"document.querySelector('#live-status').textContent==='协作已连接'");
+  await wait(b,"document.querySelector('#live-status').textContent==='协作已连接'");
   await wait(b,"directorStudio.currentProject().body.canvas.cards.length===2");
   const hold=async(w,index)=>{await js(w,`(()=>{const c=document.querySelectorAll('.generation-card')[${index}];c.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));})()`);await wait(w,`directorEditing.held().includes('card:'+directorStudio.currentProject().body.canvas.cards[${index}].id)`);};
   await hold(a,0);
@@ -34,18 +53,38 @@ app.whenReady().then(async()=>{
   await js(b,"directorStudio.currentProject().body.canvas.cards[1].title='另一处新修改';directorStudio.changed();void 0");
   await wait(a,"directorStudio.currentProject().body.canvas.cards[1].title==='另一处新修改'");
   if(!await js(a,"document.activeElement===editInput&&editInput.isConnected&&editInput.selectionStart===2"))throw Error('Remote update interrupted typing');
+  await js(a,"directorStudio.save()");
+  await js(a,"window.blockEditingSocket=true;editingSocket.close();window.editingRequests=[];");
+  await wait(a,"document.querySelector('#live-status').textContent.includes('协作断开')");
+  await js(b,"directorStudio.currentProject().body.canvas.cards[1].title='断线期间修改';directorStudio.changed();directorStudio.save()");
+  if(await js(a,"directorStudio.currentProject().body.canvas.cards[1].title==='断线期间修改'"))throw Error('Disconnected window still updated');
+  await js(a,"window.blockEditingSocket=false;window.dispatchEvent(new Event('online'))");
+  await wait(a,"directorStudio.currentProject().body.canvas.cards[1].title==='断线期间修改'");
+  const projectReads=`editingRequests.filter(([url,method])=>url==='/api/projects/${id}'&&method==='GET').length`;
+  if(await js(a,projectReads)!==1)throw Error('Reconnect must fetch the newer canvas exactly once');
+  await js(a,"window.blockEditingSocket=true;editingSocket.close()");
+  await wait(a,"document.querySelector('#live-status').textContent.includes('协作断开')");
+  await js(a,"window.blockEditingSocket=false;window.dispatchEvent(new Event('online'))");
+  await wait(a,"document.querySelector('#live-status').textContent==='协作已连接'");
+  if(await js(a,projectReads)!==1)throw Error('Reconnect fetched a canvas whose revision had not changed');
   await js(a,"document.querySelector('#toggle-timeline').click();document.querySelector('#timeline-panel').dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));void 0");
   await wait(a,"directorEditing.held().includes('timeline:main')");
   await js(b,"document.querySelector('#toggle-timeline').click()");
   await wait(b,"document.querySelector('#timeline-panel').classList.contains('edit-locked')");
   await js(a,"document.querySelector('#tl-start').value='3';document.querySelector('#tl-start').dispatchEvent(new Event('change',{bubbles:true}));void 0");
+  if(await js(a,"directorTimeline.data().start")!==3){
+    throw Error('Local timeline edit failed: '+await js(a,"JSON.stringify({start:directorTimeline.data().start, held:directorEditing.held(), status:document.querySelector('#live-status').textContent})"));
+  }
   await wait(b,"directorTimeline.data().start===3");
   fs.writeFileSync(path.join(directory,'live-locks.png'),(await b.webContents.capturePage()).toPNG());
+  for(const page of [a,b]){
+    if(await js(page,"editingRequests.some(([url,method])=>url.endsWith('/editing')&&method==='GET')"))throw Error('Editor still polls /editing');
+  }
   a.destroy();
   await wait(b,"!document.querySelector('#timeline-panel').classList.contains('edit-locked')");
   await js(b,"document.querySelector('#timeline-panel').dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));void 0");
   await wait(b,"directorEditing.held().includes('timeline:main')");
-  console.log('PASS: two pages, exclusive card and sequence leases, named owner, simultaneous disjoint save/merge, automatic remote render, crashed-tab expiry. '+directory);
+  console.log('PASS: WebSocket lock and revision pushes, HTTP save/merge, revision-based reconnect, and crashed-tab lock expiry. '+directory);
  }catch(e){failed=true;console.error(e.stack||e);}
  finally{if(backend&&backend.exitCode===null){backend.stdin.end('shutdown\n');await new Promise(resolve=>backend.once('exit',resolve));}app.exit(failed?1:0);}
 });

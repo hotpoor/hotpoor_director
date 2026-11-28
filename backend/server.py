@@ -137,6 +137,7 @@ def application(config, pool, entities):
         *workspace_routes(), *sync_routes(), *wiki_routes(),
         (r'/static/(.*)', tornado.web.StaticFileHandler, {'path': str(WEB)}),
     ], sync_lock=asyncio.Lock(), storage_lock=asyncio.Lock(), inference_manager=InferenceManager(config, entities), comfy_connection=connection, comfy_lock=asyncio.Lock(), progress_tracker=ProgressTracker(connection_url(connection)), pool=pool, entities=entities, config=config,
+       websocket_ping_interval=20, websocket_ping_timeout=20,
        cookie_secret=config['cookie_secret'], xsrf_cookies=True,
        xsrf_cookie_kwargs={'samesite': 'Strict'}, login_attempts=OrderedDict(),
        auth_slots=asyncio.Semaphore(4), bootstrap_token=os.environ.get('DIRECTOR_BOOTSTRAP_TOKEN', ''),

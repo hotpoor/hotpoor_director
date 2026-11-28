@@ -356,6 +356,51 @@ def test_cloud_generation_result_never_writes_media(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_editing_socket_pushes_project_state_and_checks_member_access(gateway):
+    from starlette.websockets import WebSocketDisconnect
+
+    client, _, users = gateway
+    owner, viewer = users
+    login(client, owner)
+    root = '/hotpoor/director/api'
+    project = client.post(root + '/projects', json={'title': 'WebSocket collaboration'}).json()
+    project_id = project['block_id']
+    socket_path = root + '/live-editing/' + project_id
+    project_path = root + '/projects/' + project_id
+    member_path = root + '/collaboration/' + project_id + '/members'
+    connection_id = uuid.uuid4().hex
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(socket_path, headers={'Origin': 'https://other.example'}):
+            pass
+    login(client, viewer)
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(socket_path):
+            pass
+    login(client, owner)
+    assert client.post(member_path, json={'login': viewer['login'], 'role': 'viewer'}).status_code == 200
+    login(client, viewer)
+    with client.websocket_connect(socket_path) as socket:
+        initial = socket.receive_json()
+        assert initial['revision'] == project['body']['revision'] and initial['leases'] == {}
+        login(client, owner)
+        headers = {'X-Director-Client': connection_id}
+        lock = client.post(project_path + '/editing', headers=headers,
+                           json={'action': 'claim', 'resource': 'timeline:main'})
+        assert lock.status_code == 200, lock.text
+        assert socket.receive_json()['leases']['timeline:main']['client'] == connection_id
+        project['body']['title'] = 'Saved over HTTP'
+        saved = client.post(project_path, json=project['body'])
+        assert saved.status_code == 200, saved.text
+        assert socket.receive_json()['revision'] == saved.json()['body']['revision']
+        assert client.post(member_path + '/' + viewer['user_id'], json={}).status_code == 200
+        updated = client.post(project_path, json={**saved.json()['body'], 'title': 'Owner only'})
+        assert updated.status_code == 200, updated.text
+        with pytest.raises(WebSocketDisconnect) as revoked:
+            socket.receive_json()
+        assert revoked.value.code == 4404
+
+
 def test_project_membership_roles_links_and_revocation(gateway):
     c, app, users = gateway
     login(c, users[0]); project=c.post('/hotpoor/director/api/projects',json={'title':'共享测试'}).json(); pid=project['block_id']

@@ -2,7 +2,9 @@
 (() => {
   'use strict';
   const studio=window.directorStudio,client=crypto.randomUUID().replaceAll('-','');
-  let projectId=null,leases={},held=new Set(),pending=new Map(),hover=null,focus=null,timer=null,running=false,online=false;
+  let projectId=null,leases={},held=new Set(),pending=new Map(),hover=null,focus=null;
+  let socket=null,reconnectTimer=null,renewTimer=null,syncTimer=null,online=false,retry=500;
+  let revision=0,leaseRevision=-1,maintenance=false,syncing=false;
   const label=document.createElement('span');label.id='live-status';label.setAttribute('role','status');document.querySelector('#save-status').after(label);
   const style=document.createElement('style');style.textContent=`
     #live-status{font-size:11px;color:#94a9b7;margin-left:12px}
@@ -14,12 +16,40 @@
   const editable=()=>project()&&!window.directorPublicShare&&(!project().permission||['owner','editor','admin'].includes(project().permission.role));
   const resource=target=>{const el=target?.closest?.('.generation-card[data-card],.timeline-panel');return el?.dataset.editResource||(el?.dataset.card?'card:'+el.dataset.card:null);};
   const mine=key=>held.has(key)&&leases[key]?.client===client&&leases[key].expires>Date.now()/1000+2;
+  const active=id=>id===projectId&&id===project()?.block_id;
+  const behind=()=>revision>(project()?.body.revision||1);
   async function api(id,body){
-    const headers={'X-Director-Client':client};if(body){headers['Content-Type']='application/json';headers['X-XSRFToken']=decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf='))?.slice(6)||'');}
-    const response=await fetch('/api/projects/'+id+'/editing',{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined});
+    const headers={'X-Director-Client':client,'Content-Type':'application/json',
+      'X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf='))?.slice(6)||'')};
+    const response=await fetch('/api/projects/'+id+'/editing',{method:'POST',headers,body:JSON.stringify(body)});
     const data=await response.json();
-    if(id===projectId&&data.leases){leases=data.leases;paint();}
-    if(!response.ok)throw Error(data.error||'编辑连接中断');return data;
+    if(active(id))updateStatus(data);
+    if(!response.ok)throw Error(data.error||data.detail||'编辑连接中断');
+  }
+  function updateStatus(data){
+    if(data.leases&&data.lease_revision>=leaseRevision){
+      leases=data.leases;leaseRevision=data.lease_revision;paint();
+    }
+    if(Number.isInteger(data.revision))revision=Math.max(revision,data.revision);
+    scheduleSync();
+  }
+  function scheduleSync(delay=0){
+    if(!online||syncing||syncTimer!==null||!project()||!behind())return;
+    syncTimer=setTimeout(()=>{syncTimer=null;void reconcile();},delay);
+  }
+  async function reconcile(){
+    const id=projectId;
+    if(!online||!active(id)||syncing||!behind())return;
+    clearTimeout(syncTimer);syncTimer=null;
+    if(studio.busy()){scheduleSync(250);return;}
+    syncing=true;
+    let result;
+    try{result=await studio.refreshProject();}
+    catch(error){
+      if(active(id))label.textContent='协作同步失败 · '+error.message;
+      return;
+    }finally{if(active(id))syncing=false;}
+    if(active(id)&&result!==null)scheduleSync(250);
   }
   function paint(){
     for(const el of document.querySelectorAll('.generation-card[data-card],.timeline-panel')){
@@ -32,22 +62,36 @@
     }
   }
   async function claim(key){
-    if(!key||!editable()||mine(key))return mine(key);
+    if(!key||!editable()||!online)return false;
+    if(mine(key))return true;
     if(leases[key]?.client!==client&&leases[key]?.expires>Date.now()/1000)return false;
     if(pending.has(key))return pending.get(key);
     const id=projectId;
     const promise=(async()=>{
-      try{await studio.save();await api(id,{action:'claim',resource:key});if(id!==projectId)return false;held.add(key);await studio.refreshProject();online=true;paint();return true;}
+      try{
+        await studio.save();
+        if(!active(id)||!online)return false;
+        await api(id,{action:'claim',resource:key});
+        if(!active(id)||leases[key]?.client!==client)return false;
+        held.add(key);scheduleRenew();
+        await reconcile();
+        return active(id)&&online&&mine(key);
+      }
       catch(error){label.textContent=error.message;return false;}
-      finally{pending.delete(key);}
+      finally{if(active(id))pending.delete(key);}
     })();pending.set(key,promise);return promise;
   }
-  async function releaseUnused(){
+  async function releaseUnused(id){
     if(studio.busy()||document.querySelector('dialog[open]'))return;
     for(const key of [...held]){
       if(key===hover||key===focus)continue;
-      const id=projectId;
-      try{await studio.save();await api(id,{action:'release',resource:key});if(id===projectId)held.delete(key);}catch(error){label.textContent=error.message;}
+      try{
+        await studio.save();
+        if(!active(id)||!online)return;
+        if(key===hover||key===focus)continue;
+        await api(id,{action:'release',resource:key});
+        if(active(id))held.delete(key);
+      }catch(error){if(active(id))label.textContent=error.message;}
     }
   }
   // Capture before card/timeline handlers. Unknown or expired leases fail closed.
@@ -61,28 +105,74 @@
   for(const type of ['pointerdown','click','dblclick','keydown','beforeinput','paste','drop','change'])document.addEventListener(type,gate,true);
   document.addEventListener('wheel',e=>{if(!e.target.closest('#canvas')&&(e.ctrlKey||e.metaKey))gate(e);},{capture:true,passive:false});
   document.addEventListener('pointerover',e=>{hover=resource(e.target);if(hover)void claim(hover);},true);
-  document.addEventListener('pointerout',e=>{hover=resource(e.relatedTarget);},true);
+  document.addEventListener('pointerout',e=>{const next=resource(e.relatedTarget);if(hover!==next){hover=next;scheduleRenew(0);}},true);
   document.addEventListener('focusin',e=>{focus=resource(e.target);if(focus)void claim(focus);},true);
-  document.addEventListener('focusout',e=>{focus=resource(e.relatedTarget);},true);
-  async function tick(){
-    if(running)return;running=true;
-    try{
-      if(!project()||document.querySelector('#editor').hidden||window.directorPublicShare)return;
-      if(projectId!==project().block_id){projectId=project().block_id;leases={};held.clear();pending.clear();hover=focus=null;}
-      if(editable()){
-        await releaseUnused();
-        for(const key of [...held]){try{await api(projectId,{action:'claim',resource:key});}catch(error){held.delete(key);label.textContent=error.message;}}
-      }
-      const status=await api(projectId);online=true;
-      if(!studio.busy()&&status.revision!==project()?.body.revision)await studio.refreshProject();
-      label.textContent='协作已连接';paint();
-    }catch(error){online=false;label.textContent='协作暂停 · '+error.message;paint();}
-    finally{running=false;clearTimeout(timer);timer=setTimeout(tick,1000);}
+  document.addEventListener('focusout',e=>{const next=resource(e.relatedTarget);if(focus!==next){focus=next;scheduleRenew(0);}},true);
+  function scheduleRenew(delay=5000){
+    if(!online||maintenance||!held.size)return;
+    if(renewTimer!==null&&delay!==0)return;
+    clearTimeout(renewTimer);
+    renewTimer=setTimeout(()=>{renewTimer=null;void renewLocks();},delay);
   }
-  window.addEventListener('director-project-opened',()=>{projectId=project().block_id;leases={};held.clear();pending.clear();hover=focus=null;online=false;void tick();});
+  async function renewLocks(){
+    const id=projectId;
+    if(!online||!active(id)||!editable()||maintenance)return;
+    maintenance=true;
+    try{
+      await releaseUnused(id);
+      for(const key of [...held]){
+        if(!active(id)||!online)return;
+        if(leases[key]?.client===client&&leases[key].expires>Date.now()/1000+10)continue;
+        try{await api(id,{action:'claim',resource:key});}
+        catch(error){if(active(id)){held.delete(key);label.textContent=error.message;}}
+      }
+    }finally{if(active(id)){maintenance=false;scheduleRenew();}}
+  }
+  function connect(){
+    const id=projectId;
+    if(!active(id)||window.directorPublicShare||socket)return;
+    clearTimeout(reconnectTimer);
+    const url=new URL('/api/live-editing/'+id,location.href);
+    url.protocol=location.protocol==='https:'?'wss:':'ws:';
+    const connection=new WebSocket(url);
+    socket=connection;
+    connection.onmessage=event=>{
+      if(socket!==connection||!active(id))return;
+      let data;
+      try{data=JSON.parse(event.data);}catch{return;}
+      if(!Number.isInteger(data.revision)||!data.leases)return;
+      if(!online){
+        online=true;retry=500;
+        label.textContent='协作已连接';
+        scheduleRenew();
+      }
+      updateStatus(data);
+    };
+    connection.onclose=event=>{
+      if(socket!==connection)return;
+      socket=null;online=false;clearTimeout(renewTimer);renewTimer=null;
+      if(!active(id))return;
+      if(event.code===4401||event.code===4404){label.textContent='协作暂停 · 请重新打开画布';return;}
+      label.textContent='协作断开 · 正在重连…';
+      reconnectTimer=setTimeout(connect,retry);
+      retry=Math.min(retry*2,10000);
+    };
+  }
+  function reset(){
+    for(const timer of [reconnectTimer,renewTimer,syncTimer])clearTimeout(timer);
+    reconnectTimer=renewTimer=syncTimer=null;
+    const previous=socket;
+    socket=null;online=false;projectId=null;leases={};held.clear();pending.clear();
+    hover=focus=null;revision=0;leaseRevision=-1;retry=500;maintenance=syncing=false;
+    previous?.close();
+  }
+  window.addEventListener('director-project-opened',()=>{
+    reset();projectId=project().block_id;
+    if(!window.directorPublicShare){label.textContent='正在连接协作…';connect();}
+  });
+  window.addEventListener('director-project-closed',reset);
   window.addEventListener('director-project-updated',paint);
   window.addEventListener('director-changed',()=>queueMicrotask(paint));
-  window.addEventListener('online',()=>void tick());
-  window.directorEditing={client,claim,refresh:tick,held:()=>[...held],locks:()=>structuredClone(leases)};
-  // Closing a page stops heartbeats; leases expire after at most 15 seconds.
+  window.addEventListener('online',connect);
+  window.directorEditing={client,claim,refresh:reconcile,held:()=>[...held],locks:()=>structuredClone(leases)};
 })();

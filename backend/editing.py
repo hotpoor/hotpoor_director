@@ -1,19 +1,29 @@
 """Database-backed per-project editing leases, shared across workers and clients."""
+import asyncio
+from contextlib import aclosing
+import logging
 import time
 import uuid
 import re
 import tornado.web
+import tornado.websocket
 from psycopg.types.json import Jsonb
 
 TTL = 15
+logger = logging.getLogger(__name__)
 
 def presence_id(project_id):
     return uuid.uuid5(uuid.NAMESPACE_URL, 'director:editing:' + project_id).hex
 
-async def read_leases(conn, project_id):
+async def read_presence(conn, project_id):
     identifier = presence_id(project_id)
     row = await (await conn.execute('SELECT body FROM entities WHERE block_id=%s FOR UPDATE', (identifier,), block_id=identifier)).fetchone()
-    return {k: v for k, v in (row or {}).get('body', {}).get('leases', {}).items() if v['expires'] > time.time()}
+    return row['body'] if row else {}
+
+
+def active_leases(presence):
+    now = time.time()
+    return {key: lease for key, lease in presence.get('leases', {}).items() if lease['expires'] > now}
 
 def resources(body):
     canvas = body.get('canvas', {})
@@ -23,7 +33,7 @@ def resources(body):
     return result
 
 async def check_locks(conn, handler, project_id, before, after):
-    leases = await read_leases(conn, project_id)
+    leases = active_leases(await read_presence(conn, project_id))
     old, new = resources(before), resources(after)
     for key in old.keys() | new.keys():
         lease = leases.get(key)
@@ -35,10 +45,7 @@ def handler_class():
     from backend.workspace import PrivateHandler, owned
     class EditingHandler(PrivateHandler):
         async def get(self, project_id):
-            project = await owned(self.projects, project_id, self.owner, 'project')
-            async with self.projects.connection() as conn:
-                leases = await read_leases(conn, project_id)
-            self.finish({'leases': leases, 'ttl': TTL, 'revision': project['body'].get('revision', 1)})
+            self.finish(await self.projects.editing.snapshot(project_id, self.owner))
 
         async def post(self, project_id):
             project = await owned(self.projects, project_id, self.owner, 'project')
@@ -48,19 +55,71 @@ def handler_class():
             if not re.fullmatch('[0-9a-f]{32}', client) or action not in ('claim', 'release') or not isinstance(key, str) or not re.fullmatch(r'(?:card:[0-9a-f]{32}|timeline:(?:main|[0-9a-f]{32}))', key) or (action == 'claim' and key not in resources(project['body'])):
                 raise tornado.web.HTTPError(400, reason='编辑锁参数不正确')
             async with self.projects.connection() as conn:
-                leases = await read_leases(conn, project_id)
+                presence = await read_presence(conn, project_id)
+                leases = active_leases(presence)
+                lease_revision = presence.get('lease_revision', 0)
                 lease = leases.get(key)
                 mine = lease and lease['client'] == client and lease['user_id'] == self.user['user_id']
                 if action == 'claim':
                     if lease and not mine:
                         self.set_status(423)
-                        self.finish({'error': lease['login'] + ' 正在编辑', 'leases': leases})
+                        self.finish({'error': lease['login'] + ' 正在编辑', 'leases': leases, 'lease_revision': lease_revision})
                         return
                     leases[key] = {'client': client, 'user_id': self.user['user_id'], 'login': self.user['login'], 'expires': time.time() + TTL}
                 elif mine:
                     del leases[key]
-                identifier = presence_id(project_id)
-                body = {'kind': 'edit_presence', 'owner_id': self.owner, 'project_id': project_id, 'leases': leases}
-                await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT (block_id) DO UPDATE SET body=EXCLUDED.body', (identifier, Jsonb(body)), block_id=identifier)
-            self.finish({'leases': leases, 'ttl': TTL, 'revision': project['body'].get('revision', 1)})
+                if leases != presence.get('leases', {}):
+                    identifier = presence_id(project_id)
+                    lease_revision += 1
+                    body = {'kind': 'edit_presence', 'owner_id': self.owner, 'project_id': project_id,
+                            'leases': leases, 'lease_revision': lease_revision}
+                    await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT (block_id) DO UPDATE SET body=EXCLUDED.body', (identifier, Jsonb(body)), block_id=identifier)
+            self.finish({'leases': leases, 'lease_revision': lease_revision, 'ttl': TTL,
+                         'revision': project['body'].get('revision', 1)})
     return EditingHandler
+
+
+def socket_class():
+    from backend.server import BaseHandler
+
+    class EditingSocket(tornado.websocket.WebSocketHandler, BaseHandler):
+        task = None
+
+        async def prepare(self):
+            super().prepare()
+            user = await self.session_user()
+            if not user or self.settings.get('cloud_user'):
+                raise tornado.web.HTTPError(401)
+            self.owner = user['user_id']
+            self.events = self.settings['entities'].editing
+            await self.events.snapshot(self.path_args[0], self.owner)
+
+        def open(self, project_id):
+            self.task = asyncio.create_task(self.send_states(project_id))
+
+        async def send_states(self, project_id):
+            try:
+                async with aclosing(self.events.states(project_id, self.owner)) as states:
+                    async for state in states:
+                        user = await self.session_user()
+                        if not user or user['user_id'] != self.owner:
+                            self.close(4401)
+                            return
+                        await self.write_message(state)
+                self.close(1001)
+            except tornado.websocket.WebSocketClosedError:
+                pass
+            except tornado.web.HTTPError:
+                self.close(4404)
+            except Exception:
+                logger.exception('Director editing socket disconnected')
+                self.close(1011)
+
+        def on_message(self, message):
+            self.close(1008)
+
+        def on_close(self):
+            if self.task is not None:
+                self.task.cancel()
+
+    return EditingSocket

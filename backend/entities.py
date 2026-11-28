@@ -1,6 +1,7 @@
 """UUID-routed entities; the main database coordinates cross-shard commits."""
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
+import logging
 
 actor_context = ContextVar("director_actor", default=None)
 import re
@@ -8,10 +9,13 @@ import uuid
 import time
 from psycopg.types.json import Jsonb
 
-from psycopg import sql
+from psycopg import Error, sql
+
+from backend.editing_events import CHANNEL, EditingEvents
 
 LOCK = 804512321
 PREFIX = 'director_entities_'
+logger = logging.getLogger(__name__)
 
 
 def shard_index(block_id):
@@ -26,6 +30,7 @@ class EntityStore:
         self.shard_pools = tuple(shard_pools)
         if len(self.shard_pools) != 2:
             raise ValueError('Exactly two entity shards are required')
+        self.editing = EditingEvents(self.index_pool, self.shard_pools)
 
     @asynccontextmanager
     async def connection(self):
@@ -72,6 +77,15 @@ class EntityStore:
                                 for conn in connections:
                                     await conn.close()
                                 raise
+                        if tx.editing_projects:
+                            # NOTIFY belongs on the index connection after shard commits.
+                            # PostgreSQL cannot prepare a shard transaction containing NOTIFY.
+                            try:
+                                await index.execute('SELECT pg_notify(%s, id) FROM unnest(%s::text[]) AS ids(id)',
+                                                    (CHANNEL, sorted(tx.editing_projects)))
+                                await index.commit()
+                            except Error:
+                                logger.warning('Could not notify Director editing listeners', exc_info=True)
             finally:
                 await index.rollback()
                 await index.execute('SELECT pg_advisory_unlock(%s)', (LOCK,))
@@ -101,6 +115,7 @@ class EntityTransaction:
         self.connections = connections
         self.used = set()
         self.writes = False
+        self.editing_projects = set()
         self.identifier = PREFIX + uuid.uuid4().hex
 
     async def _connection(self, number):
@@ -122,6 +137,10 @@ class EntityTransaction:
             after = await (await conn.execute('SELECT body FROM entities WHERE block_id=%s', (block_id,))).fetchone()
             old, new = (before or {}).get('body'), (after or {}).get('body')
             body = new or old or {}
+            if old != new and body.get('kind') == 'project':
+                self.editing_projects.add(block_id)
+            elif old != new and body.get('kind') == 'edit_presence':
+                self.editing_projects.add(body['project_id'])
             if old != new and body.get('kind') in ('project', 'chat', 'chat_pack', 'generation', 'asset', 'cloud_upload'):
                 event_id = uuid.uuid4().hex
                 # Audit and entity are always written to the same shard/transaction.
