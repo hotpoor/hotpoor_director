@@ -248,7 +248,7 @@
   function referenceLimit(card){return state.models.find(m=>m.id===card.model)?.ref_limit || (card.mode==='reference'?8:card.type==='video'?2:1);}
   function referenceLabel(card,i){if((card.model||'').startsWith('qwen-image-2.1'))return 'Image '+(i+1);if(card.mode==='reference'){const d=draft(card),kind=refKind(d,d.refs[i]);return `${{image:'Picture',video:'Video',audio:'Audio'}[kind]} ${d.refs.slice(0,i+1).filter(r=>refKind(d,r)===kind).length}`;}return card.type==='video'?(i?'尾帧':'首帧'):String(i+1);}
   function usesCloudFrames(model){return model.api_version==='v2'||model.video_api==='wan'||model.native_api==='kling';}
-  function acceptsReference(card,mime){const spec=state.models.find(m=>m.id===card.model);if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
+  function acceptsReference(card,mime){const spec=availableCardModel(card);if(!spec)return false;if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
   function refKind(d,id){return d.ref_info?.[id]?.mime?.split('/')[0] || 'image';}
   function rememberRef(d,asset){(d.ref_info ||= {})[asset.id]={mime:asset.mime,name:asset.name};}
   function checkRefCount(card,d,mime){const kind=mime.split('/')[0];if(!acceptsReference(card,mime))throw Error('当前模型不支持此参考类型');if(d.refs.length>=referenceLimit(card))throw Error(`最多 ${referenceLimit(card)} 项参考素材`);if(kind!=='image'&&d.refs.filter(r=>refKind(d,r)===kind).length>=3)throw Error('视频和音频各最多 3 项');}
@@ -400,6 +400,19 @@
     }catch(error){tell(error.message);if(state.project===project){renderCard(card);changed();}}
     finally{importing=false;}
   }
+  const sourceForModel = model => model.provider === 'service-inference' ? 'cloud' : 'local';
+  function generationSource(card) {
+    if (window.directorCloud) return 'cloud';
+    if (card.model_source === 'cloud' || card.model_source === 'local') return card.model_source;
+    const savedModel = card.model || card.drafts?.[card.mode]?.model;
+    return savedModel?.startsWith('si:') ? 'cloud' : 'local';
+  }
+  function availableCardModel(card) {
+    return state.models.find(model => model.id === card.model && sourceForModel(model) === generationSource(card));
+  }
+  function sourceOptions(source) {
+    return `<option value="local" ${source==='local'?'selected':''}>本地显卡</option><option value="cloud" ${source==='cloud'?'selected':''}>云端 Inference</option>`;
+  }
   function cardCredentials(card) {
     const all=state.inferenceCredentials||{keys:[]};
     const keys=(all.keys||[]).filter(p=>(all.enabled_key_ids||[]).includes(p.id));
@@ -428,10 +441,14 @@
       el.insertAdjacentHTML('beforeend',cardPorts());el.querySelector('.asset-content').insertAdjacentHTML('beforeend','<details class="imported-library" open></details>');renderLibrary(card);
       return;
     }
-    const credentials=cardCredentials(card);
-    const cardModels=state.models.map(m=>m.provider==='service-inference'?{...m,available:(m.credential_ids||[]).includes(card.credential_id)}:m);
-    const available = cardModels.filter(m => m.type === card.type&&(m.available!==false||m.id===card.model));
-    const model = available.find(m => m.id === (card.model || draft(card).model)) || available[0];
+    const source = generationSource(card);
+    const preferred = card.model || card.drafts?.[card.mode]?.model;
+    const credentials = source === 'cloud' ? cardCredentials(card) : null;
+    const available = state.models.filter(model => model.type === card.type && sourceForModel(model) === source)
+      .map(model => source === 'cloud' ? {...model, available: (model.credential_ids || []).includes(card.credential_id)} : model)
+      .filter(model => model.available !== false || model.id === preferred);
+    const selectedId = preferred || (source === 'local' ? draft(card).model : '');
+    const model = available.find(model => model.id === selectedId) || (!preferred ? available[0] : null);
     if(model) {
       card.model = model.id;
       if(!model.modes.includes(card.mode) && model.modes.length) {
@@ -439,15 +456,15 @@
         changed();
       }
     }
-    const d = draft(card), unsupported = model?.available===false||!model?.modes.includes(card.mode);
+    const d = model ? draft(card) : null, unsupported = model?.available===false||!model?.modes.includes(card.mode);
     const tabLabels = card.type === 'image' ? ['文生图','图生图','参考图'] : ['文生视频','图生视频','多元素参考'];
-    el.innerHTML = `<header class="card-heading"><span class="card-grip">⠿</span><strong title="${esc(cardName(card))}">${esc(cardName(card))}</strong><button class="quiet rename-card" title="重命名卡片" aria-label="重命名卡片">✎</button><small>${card.id.slice(0,6).toUpperCase()}</small><button class="quiet remove-card" title="移除卡片">✕</button></header><div class="card-progress"></div><div class="card-content"><section class="card-results"></section><details class="imported-library" open></details>${(model?.provider==='service-inference'||credentials.keys.length||card.credential_id)?`<label class="model-picker">生成 AK<select data-credential><option value="">请选择生成 AK</option>${credentials.keys.map(p=>`<option value="${esc(p.id)}" ${p.id===card.credential_id?'selected':''}>${esc(p.name)}</option>`).join('')}${card.credential_id&&!credentials.keys.some(p=>p.id===card.credential_id)?'<option selected disabled>原 AK 在当前账号不可用，请重新选择</option>':''}</select></label>`:''}<label class="model-picker">模型<select data-field="model" ${available.length?'':'disabled'}>${available.map(m=>`<option value="${m.id}" ${m.available===false?'disabled':''} ${m.id===d.model?'selected':''}>${esc(m.name)}${m.available===false?'（所选 AK 不可用）':''}</option>`).join('') || '<option>暂无可用模型</option>'}</select></label><div class="generation-tabs" role="tablist">${['text','image','reference','edit','series'].map((m,i)=>model?.modes.includes(m)?`<button role="tab" aria-selected="${m===card.mode}" data-mode="${m}">${model?.mode_labels?.[m]|| (model?.type==='image'&&model?.provider==='service-inference'?({text:'文生图',image:'图片编辑',reference:'多图融合',edit:'交互编辑',series:'组图生成'}[m]):tabLabels[i])}</button>`:'').join('')}</div><div class="generation-settings">${model?.note?`<p class="mode-note">${esc(model.note)}</p>`:''}<label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>${d.model==='z-image'?`<label>反向提示词<textarea data-field="negative_prompt" rows="2" placeholder="希望避免的内容…">${esc(d.negative_prompt)}</textarea></label>`:''}${card.mode!=='text' ? `<div class="ref-zone" tabindex="0"><span>${card.mode==='reference'?'参考素材（按类型编号）':card.type==='video'?(referenceLimit(card)>1?'首帧 / 尾帧（可选）':'首帧图片'):'输入图片'}</span><button class="quiet choose-ref">＋ 添加${model?.ref_types?'素材':'图片'} · 拖入 / 粘贴</button><input hidden class="ref-upload" type="file" accept="${model?.ref_types?'image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/*':'image/png,image/jpeg,image/webp'}" ${card.type==='video'||card.mode==='reference'?'multiple':''}></div><div class="ref-list">${d.refs.map((r,i)=>`<div>${refKind(d,r)==='image'?`<button type="button" class="local-reference-mention" data-ref-mention="${esc(localReferenceToken(d,i))}" title="插入 ${esc(localReferenceToken(d,i))}">${refPreview(d,r)}</button>`:refPreview(d,r)}<button class="quiet" data-remove-ref="${i}" title="移除参考素材">✕</button><small>${referenceLabel(card,i)}</small><button type="button" class="quiet reference-token" data-ref-mention="${esc(localReferenceToken(d,i))}">${esc(localReferenceToken(d,i))}</button></div>`).join('')}</div>`:''}${sizeHelp(card,model)}${h3Options(card)}${model?.supports_turbo?`<label class="cloud-checkbox"><input data-field="turbo_mode" type="checkbox" ${d.turbo_mode?'checked':''}>Turbo 加速 · 4 步</label><p class="mode-note">更快预览，细节、动作和声音效果可能有变化；关闭后恢复标准步数。</p>`:''}<div class="parameter-grid"><label>宽度<input data-field="width" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.width}"></label><label>高度<input data-field="height" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.height}"></label><label>步数<input data-field="steps" type="number" min="1" max="${d.model==='z-image'?60:40}" value="${d.steps}" ${model?.fixed_steps||(model?.supports_turbo&&d.turbo_mode)?'readonly':''}></label>${d.model==='z-image'?`<label>CFG / 提示词引导<input data-field="cfg" type="number" min="1" max="20" step="0.5" value="${d.cfg}"></label>`:''}${card.type==='video'?`<label>时长 / 秒<input data-field="duration" type="number" min="1" max="15" step="1" value="${d.duration}"></label>`:(d.model||'').startsWith('qwen-image-2.1')?'':`<label>重绘强度<input data-field="denoise" type="number" min="0.01" max="1" step="0.05" value="${d.denoise}" ${card.mode==='text'?'disabled':''}></label>`}</div><label>种子 <small>−1 为随机</small><input data-field="seed" type="number" min="-1" max="9007199254740991" value="${d.seed}"></label><button class="generate" ${unsupported?'disabled':''}>${unsupported?'当前模式暂不可生成':'生成'+(card.type==='image'?'图片':'视频')+' ↗'}</button><p class="card-feedback" role="status"></p></div></div>${['n','s','e','w','ne','nw','se','sw'].map(dir=>`<div class="resize-handle resize-${dir}" data-resize="${dir}"></div>`).join('')}`;
+    el.innerHTML = `<header class="card-heading"><span class="card-grip">⠿</span><strong title="${esc(cardName(card))}">${esc(cardName(card))}</strong><button class="quiet rename-card" title="重命名卡片" aria-label="重命名卡片">✎</button><small>${card.id.slice(0,6).toUpperCase()}</small><button class="quiet remove-card" title="移除卡片">✕</button></header><div class="card-progress"></div><div class="card-content"><section class="card-results"></section><details class="imported-library" open></details>${!window.directorCloud?`<label class="model-picker">生成方式<select data-model-source>${sourceOptions(source)}</select></label>`:''}${credentials?`<label class="model-picker">生成 AK<select data-credential><option value="">请选择生成 AK</option>${credentials.keys.map(p=>`<option value="${esc(p.id)}" ${p.id===card.credential_id?'selected':''}>${esc(p.name)}</option>`).join('')}${card.credential_id&&!credentials.keys.some(p=>p.id===card.credential_id)?'<option selected disabled>原 AK 在当前账号不可用，请重新选择</option>':''}</select></label>`:''}<label class="model-picker">${window.directorCloud?'云端模型':'模型'}<select data-field="model" ${available.length?'':'disabled'}>${!model?`<option value="" selected disabled>${available.length?'请选择模型':source==='cloud'?'暂无可用云端模型，请检查生成 AK':'暂无可用本地模型'}</option>`:''}${available.map(m=>`<option value="${m.id}" ${m.available===false?'disabled':''} ${m.id===model?.id?'selected':''}>${esc(m.name)}${m.available===false?'（所选 AK 不可用）':''}</option>`).join('')}</select></label><div class="generation-tabs" role="tablist">${['text','image','reference','edit','series'].map((m,i)=>model?.modes.includes(m)?`<button role="tab" aria-selected="${m===card.mode}" data-mode="${m}">${model?.mode_labels?.[m]|| (model?.type==='image'&&model?.provider==='service-inference'?({text:'文生图',image:'图片编辑',reference:'多图融合',edit:'交互编辑',series:'组图生成'}[m]):tabLabels[i])}</button>`:'').join('')}</div><div class="generation-settings">${model?`${model?.note?`<p class="mode-note">${esc(model.note)}</p>`:''}<label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>${d.model==='z-image'?`<label>反向提示词<textarea data-field="negative_prompt" rows="2" placeholder="希望避免的内容…">${esc(d.negative_prompt)}</textarea></label>`:''}${card.mode!=='text' ? `<div class="ref-zone" tabindex="0"><span>${card.mode==='reference'?'参考素材（按类型编号）':card.type==='video'?(referenceLimit(card)>1?'首帧 / 尾帧（可选）':'首帧图片'):'输入图片'}</span><button class="quiet choose-ref">＋ 添加${model?.ref_types?'素材':'图片'} · 拖入 / 粘贴</button><input hidden class="ref-upload" type="file" accept="${model?.ref_types?'image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/*':'image/png,image/jpeg,image/webp'}" ${card.type==='video'||card.mode==='reference'?'multiple':''}></div><div class="ref-list">${d.refs.map((r,i)=>`<div>${refKind(d,r)==='image'?`<button type="button" class="local-reference-mention" data-ref-mention="${esc(localReferenceToken(d,i))}" title="插入 ${esc(localReferenceToken(d,i))}">${refPreview(d,r)}</button>`:refPreview(d,r)}<button class="quiet" data-remove-ref="${i}" title="移除参考素材">✕</button><small>${referenceLabel(card,i)}</small><button type="button" class="quiet reference-token" data-ref-mention="${esc(localReferenceToken(d,i))}">${esc(localReferenceToken(d,i))}</button></div>`).join('')}</div>`:''}${sizeHelp(card,model)}${h3Options(card)}${model?.supports_turbo?`<label class="cloud-checkbox"><input data-field="turbo_mode" type="checkbox" ${d.turbo_mode?'checked':''}>Turbo 加速 · 4 步</label><p class="mode-note">更快预览，细节、动作和声音效果可能有变化；关闭后恢复标准步数。</p>`:''}<div class="parameter-grid"><label>宽度<input data-field="width" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.width}"></label><label>高度<input data-field="height" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.height}"></label><label>步数<input data-field="steps" type="number" min="1" max="${d.model==='z-image'?60:40}" value="${d.steps}" ${model?.fixed_steps||(model?.supports_turbo&&d.turbo_mode)?'readonly':''}></label>${d.model==='z-image'?`<label>CFG / 提示词引导<input data-field="cfg" type="number" min="1" max="20" step="0.5" value="${d.cfg}"></label>`:''}${card.type==='video'?`<label>时长 / 秒<input data-field="duration" type="number" min="1" max="15" step="1" value="${d.duration}"></label>`:(d.model||'').startsWith('qwen-image-2.1')?'':`<label>重绘强度<input data-field="denoise" type="number" min="0.01" max="1" step="0.05" value="${d.denoise}" ${card.mode==='text'?'disabled':''}></label>`}</div><label>种子 <small>−1 为随机</small><input data-field="seed" type="number" min="-1" max="9007199254740991" value="${d.seed}"></label><button class="generate" ${unsupported?'disabled':''}>${unsupported?'当前模式暂不可生成':'生成'+(card.type==='image'?'图片':'视频')+' ↗'}</button><p class="card-feedback" role="status"></p>`:'<button class="generate" disabled>请选择生成模型</button><p class="card-feedback" role="status"></p>'}</div></div>${['n','s','e','w','ne','nw','se','sw'].map(dir=>`<div class="resize-handle resize-${dir}" data-resize="${dir}"></div>`).join('')}`;
     el.insertAdjacentHTML('beforeend',cardPorts());
     if(model?.provider==='service-inference')el.querySelector('.generation-settings').innerHTML=cloudFields(card,model,d);
-    arrangeGenerationCard(card,el);
-    renderResults(card);renderLibrary(card);updateSizeFeedback(card);
+    arrangeGenerationCard(card, el, model);
+    renderResults(card);renderLibrary(card);if(model)updateSizeFeedback(card);
   }
-  function arrangeGenerationCard(card,el){
+  function arrangeGenerationCard(card,el,model){
     el.classList.add('generation-workbench');
     const preview=el.querySelector('.card-content'),settings=el.querySelector('.generation-settings');
     const workspace=document.createElement('div');workspace.className='generation-workspace';
@@ -466,7 +483,7 @@
     const mentions=settings.querySelector('.reference-mentions');
     if(parameters&&prompt)(mentions||prompt).after(parameters);
     const footer=document.createElement('div');footer.className='generation-submit';
-    footer.innerHTML='<button type="button" class="quiet generation-size-link" data-edit-dimensions title="查看并调整输出尺寸"><span class="generation-size-summary"></span><small>调整尺寸 ↗</small></button>';
+    if(model)footer.innerHTML='<button type="button" class="quiet generation-size-link" data-edit-dimensions title="查看并调整输出尺寸"><span class="generation-size-summary"></span><small>调整尺寸 ↗</small></button>';
     footer.append(settings.querySelector('.generate'),settings.querySelector('.card-feedback'));
     workspace.after(footer);
     const toggle=document.createElement('button');toggle.type='button';toggle.className='quiet card-layout-toggle';toggle.dataset.cardLayout='';
@@ -853,7 +870,7 @@
     const v=state.project.body.canvas.viewport;
     const nextX=cards().length ? Math.max(...cards().map(c=>c.x+c.w))+80 : (50-v.x)/v.zoom;
     const card={id:uid(),type,mode:'text',x:nextX,y:cards()[0]?.y ?? (40-v.y)/v.zoom,w:920,h:Math.max(520,Math.min(720,($('#canvas').clientHeight-80)/v.zoom)),drafts:{},pins:[],pinLimit:2};
-    cards().push(card);draft(card);renderCanvas();changed();
+    cards().push(card);renderCanvas();changed();
   }
   for(const type of ['select','focusout','keyup','pointerup','input'])$('#canvas-world').addEventListener(type,rememberPromptSelection,true);
   $('#canvas-world').addEventListener('pointerdown',event=>{
@@ -886,13 +903,19 @@
     if(event.target.hasAttribute('data-credential')){
       card.credential_id=event.target.value;changed();renderCard(card);return;
     }
-    if(event.target.dataset.field==='model'){
-      const model=state.models.find(m=>m.id===event.target.value&&m.type===card.type);
-      if(!model)return;
-      card.model=model.id;
+    if(event.target.hasAttribute('data-model-source') || event.target.dataset.field==='model'){
+      const switchingSource=event.target.hasAttribute('data-model-source');
+      if(switchingSource){
+        if(window.directorCloud || !['local','cloud'].includes(event.target.value))return;
+        card.model_source=event.target.value;
+      }else{
+        const model=state.models.find(m=>m.id===event.target.value&&m.type===card.type);
+        if(!model || sourceForModel(model)!==generationSource(card))return;
+        card.model=model.id;
+      }
       const top=el.querySelector('.card-content').scrollTop,editorTop=el.querySelector('.generation-editor')?.scrollTop||0;
       renderCard(card);el.querySelector('.card-content').scrollTop=top;el.querySelector('.generation-editor').scrollTop=editorTop;
-      el.querySelector('[data-field=model]').focus({preventScroll:true});changed();
+      el.querySelector(switchingSource?'[data-model-source]':'[data-field=model]').focus({preventScroll:true});changed();
     }
     if(event.target.dataset.hideJob){const id=event.target.dataset.hideJob;card.hiddenJobs=[...new Set([...(card.hiddenJobs||[]),id])];card.pins=(card.pins||[]).filter(p=>p!==id);if(card.selected===id)delete card.selected;renderResults(card);changed();}
     if(event.target.classList.contains('sync-pins')){card.syncPinPlayback=event.target.checked;changed();if(card.syncPinPlayback)startPins(card);}
@@ -938,8 +961,9 @@
     if(button.dataset.unpin){card.pins=card.pins.filter(id=>id!==button.dataset.unpin);renderResults(card);changed();}
     if(button.classList.contains('pin-current')){const selected=card.selected||state.history.find(h=>h.body.card_id===card.id&&!(card.hiddenJobs||[]).includes(h.block_id))?.block_id;card.pins||=[];if(card.pins.includes(selected))return;if(card.pins.length>=(card.pinLimit??2)){tell('对比位已满，可增加数量或取消已有固定。');return;}card.pins.push(selected);renderResults(card);changed();}
     if(button.dataset.removeRef!==undefined){draft(card).refs.splice(Number(button.dataset.removeRef),1);renderCard(card);changed();}
-    if(button.classList.contains('reuse-params')){const h=state.history.find(h=>h.block_id===button.dataset.job);card.model=h.body.model;card.mode=h.body.mode;card.drafts[card.mode]={...h.body.params,model:h.body.model,refs:[...h.body.refs],ref_info:h.body.ref_info||{}};renderCard(card);changed();}
+    if(button.classList.contains('reuse-params')){const h=state.history.find(h=>h.block_id===button.dataset.job);const source=h.body.model.startsWith('si:')?'cloud':'local';if(window.directorCloud&&source==='local'){tell('请在桌面端复用本地显卡参数');return;}card.model_source=source;card.model=h.body.model;card.mode=h.body.mode;card.drafts[card.mode]={...h.body.params,model:h.body.model,refs:[...h.body.refs],ref_info:h.body.ref_info||{}};renderCard(card);changed();}
     if(button.classList.contains('generate')){
+      if(!availableCardModel(card)){tell('请选择当前生成方式可用的模型');return;}
       const dimensionError=updateSizeFeedback(card);if(dimensionError){el.querySelector('.size-help').scrollIntoView({block:'center'});tell(dimensionError);return;}
       button.disabled=true;const feedback=el.querySelector('.card-feedback');feedback.textContent='保存并提交…';
       const projectId=state.project.block_id, outputStorage=window.directorCloud||$('#asset-import-mode').value==='cloud'?'cloud':'local';

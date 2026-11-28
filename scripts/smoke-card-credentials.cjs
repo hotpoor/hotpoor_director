@@ -44,6 +44,32 @@ app.whenReady().then(async()=>{
     })()`);
     await wait("!document.querySelector('#editor').hidden");
     await js("document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
+    if(!await js(`(()=>{
+      const card=document.querySelector('[data-card]');
+      const options=[...card.querySelector('[data-field=model]').options];
+      window.savedLocalModel=card.querySelector('[data-field=model]').value;
+      return card.querySelector('[data-model-source]').value==='local'&&options.length>0&&
+        options.every(option=>option.value&&!option.value.startsWith('si:'))&&!card.querySelector('[data-credential]');
+    })()`))throw Error('The local picker mixed cloud models or credentials');
+    await js(`window.setModelSource=async value=>{
+      const picker=document.querySelector('[data-model-source]');
+      const resource='card:'+picker.closest('[data-card]').dataset.card;
+      picker.focus();
+      if(!await directorEditing.claim(resource))throw Error('Could not edit the generation card');
+      const input=document.querySelector('[data-model-source]');
+      input.value=value;input.dispatchEvent(new Event('change',{bubbles:true}));
+    };setModelSource('cloud')`);
+    const configured=await js(`(()=>{
+      const card=document.querySelector('[data-card]');
+      const ids=[...card.querySelector('[data-field=model]').options].map(option=>option.value).filter(Boolean);
+      return {source:card.querySelector('[data-model-source]').value,ids,disabled:card.querySelector('.generate').disabled,
+        saved:directorStudio.currentProject().body.canvas.cards[0].model, prior:savedLocalModel};
+    })()`);
+    if(configured.source!=='cloud'||!configured.ids.length||configured.ids.some(id=>!id.startsWith('si:'))||
+        !configured.disabled||configured.prior!==configured.saved)throw Error('Unexpected cloud picker: '+JSON.stringify(configured));
+    await js("setModelSource('local')");
+    if(await js("document.querySelector('[data-field=model]').value")!==await js('savedLocalModel'))throw Error('Local selection was lost after switching sources');
+    await js("setModelSource('cloud')");
     if(!await js("document.querySelector('[data-card] [data-credential]')?.value===firstKey"))throw Error('New card has no usable AK selector with null default');
     if(!await js("[...document.querySelector('[data-card] [data-field=model]').options].some(o=>o.value.startsWith('si:')&&!o.disabled)"))throw Error('No selectable video model');
     await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");
@@ -59,6 +85,15 @@ app.whenReady().then(async()=>{
     await js(`directorStudio.openProject('${project.block_id}')`);
     await wait("document.querySelector('[data-credential]')?.value===secondKey");
     if(await js("document.querySelector('[data-field=model]').value")!=='si:dreamina-seedance-2-0-260128-max')throw Error('Model not restored');
+    if(await js("document.querySelector('[data-model-source]').value")!=='cloud')throw Error('Generation source was not restored');
+    await js("document.querySelector('#add-video').click();window.directorCloud=true;document.querySelector('#add-image').click()");
+    if(!await js(`(()=>{
+      const cards=[...document.querySelectorAll('[data-card]')];
+      return !document.querySelector('[data-model-source]')&&cards.every(card=>
+        [...card.querySelector('[data-field=model]').options].every(option=>!option.value||option.value.startsWith('si:')))&&
+        cards[1].querySelector('.generate').disabled&&directorStudio.currentProject().body.canvas.cards[1].model===savedLocalModel;
+    })()`))throw Error('Browser canvas exposed local models or rewrote a legacy local card');
+    await js('window.directorCloud=false');
     fs.writeFileSync(path.join(directory,'new-video-card.png'),(await win.webContents.capturePage()).toPNG());
     console.log('Video card UI passed: missing default AK, cloud model selection, AK switching, save and reopen; real editing leases; no generation. Artifacts:',directory);
     await js('directorStudio.save()');win.destroy();

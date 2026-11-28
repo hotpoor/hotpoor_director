@@ -86,7 +86,12 @@ def test_device_authorization_scoping_revocation_and_expiry(gateway):
     assert c.get('/hotpoor/director/api/me').status_code == 401
 
 
-def test_access_key_calls_catalog_and_models_without_browser_session(gateway):
+def test_access_key_calls_catalog_and_models_without_browser_session(gateway, monkeypatch):
+    from unittest.mock import AsyncMock
+    from backend import generation
+
+    probe = AsyncMock(side_effect=AssertionError('Cloud model listing must not reach ComfyUI'))
+    monkeypatch.setattr(generation, 'comfy_at', probe)
     client, app, _ = gateway
     user_id = uuid.uuid4().hex
     login_name = 'device:director-test-' + user_id
@@ -115,7 +120,10 @@ def test_access_key_calls_catalog_and_models_without_browser_session(gateway):
     models = client.get(api + '/models')
     alias = client.get(api + '/v1/models')
     assert models.status_code == alias.status_code == 200, alias.text
-    assert models.json()['models'] == alias.json()['models']
+    inventory = models.json()['models']
+    assert inventory and all(model['provider'] == 'service-inference' for model in inventory)
+    assert inventory == alias.json()['models']
+    probe.assert_not_called()
     assert client.post(keys_path, json={'name': 'Another key', 'expires_at': None}).status_code == 401
 
     with app.db() as db:
@@ -403,7 +411,7 @@ def test_project_membership_roles_links_and_revocation(gateway):
 
 
 def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
     import director
     from backend import inference,cloud_storage
     c,app,users=gateway;model='si:dola-seedream-5-0-pro-260628';card_id=uuid.uuid4().hex
@@ -413,6 +421,10 @@ def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
     login(c,users[1]);c.get(route)
     owner=director.runtime.apps[users[0]['user_id']]['app'].settings
     editor=director.runtime.apps[users[1]['user_id']]['app'].settings
+    local_queue = AsyncMock()
+    local_queue.__aenter__.side_effect = AssertionError('Cloud generation must not wait for the local queue')
+    monkeypatch.setitem(owner, 'comfy_lock', local_queue)
+    monkeypatch.setitem(editor, 'comfy_lock', local_queue)
     def keys(config,name):
         inference.save_keys(config,{'active_key_id':name,'keys':[{'id':name,'name':name,'api_key':name+'-secret','models':[{'id':inference.BY_ID[model]['remote_model'],'type':'image'}]}]})
     keys(owner['config'],'owner-key')
@@ -448,6 +460,7 @@ def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
     body=generated.json()['body'];assert body['credential_id']=='editor-key' and body['credential_owner']==users[1]['user_id']
     assert body['owner_id']==users[0]['user_id'] and body['created_by']['user_id']==users[1]['user_id']
     launch.assert_called_once();assert 'secret' not in generated.text
+    local_queue.__aenter__.assert_not_called()
     with app.db('xialiwei_api'+str(int(payload['request_id'],16)%2+1)) as db:
         db.execute("UPDATE director.entities SET body=body || %s WHERE block_id=%s",(json.dumps({'status':'failed'}),payload['request_id']))
 

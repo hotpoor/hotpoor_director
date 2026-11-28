@@ -252,25 +252,29 @@ class ModelsHandler(PrivateHandler):
         from backend.inference import load_keys, keys_view, model_access, enabled_ids
 
         settings = self.settings
+        cloud_mode = bool(settings['config'].get('cloud_mode'))
+        inventory = CLOUD_MODELS if cloud_mode else MODELS
         key_ids = None
         if project_id is not None:
-            if not settings['config'].get('cloud_mode') or self.collaboration_project != project_id:
+            if not cloud_mode or self.collaboration_project != project_id:
                 raise tornado.web.HTTPError(404)
             if self.collaboration_role not in ('owner', 'editor', 'admin'):
-                self.finish({'models': MODELS, 'online': False, 'inference_credentials': {'keys': []}})
+                self.finish({'models': inventory, 'online': False, 'inference_credentials': {'keys': []}})
                 return
             owner_settings = self.application.settings
             key_ids = load_canvas_resources(owner_settings['config'], project_id).get('generation_key_ids')
             if key_ids:
                 settings = owner_settings
-        try:
-            await asyncio.wait_for(comfy_at(endpoint(self.settings), '/system_stats'), 3)
-            online = True
-        except (HTTPClientError, OSError, asyncio.TimeoutError):
-            online = False
+        online = False
+        if not cloud_mode:
+            try:
+                await asyncio.wait_for(comfy_at(endpoint(self.settings), '/system_stats'), 3)
+                online = True
+            except (HTTPClientError, OSError, asyncio.TimeoutError):
+                online = False
         allowed,error=await model_access(settings['config'],settings['inference_manager'],all_keys=True,key_ids=key_ids)
         credentials=selected_generation_keys(load_keys(settings['config']),key_ids)
-        models=[{**m,'credential_ids':[p['id'] for p in credentials['keys'] if p['id'] in enabled_ids(credentials) and m.get('remote_model') in {x['id'] for x in p.get('models') or []}], 'available':m.get('provider')!='service-inference' or m['remote_model'] in allowed} for m in MODELS]
+        models=[{**m,'credential_ids':[p['id'] for p in credentials['keys'] if p['id'] in enabled_ids(credentials) and m.get('remote_model') in {x['id'] for x in p.get('models') or []}], 'available':m.get('provider')!='service-inference' or m['remote_model'] in allowed} for m in inventory]
         self.finish({'models':models,'online':online,'inference_configured':bool(credentials['keys']),'inference_credentials':keys_view(credentials),'model_error':error})
 
 

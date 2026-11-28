@@ -44,6 +44,14 @@ app.whenReady().then(async()=>{
     })()`);
     await wait("!document.querySelector('#editor').hidden");
     await js("document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
+    await js(`(async()=>{
+      const picker=document.querySelector('[data-model-source]');
+      const resource='card:'+picker.closest('[data-card]').dataset.card;
+      picker.focus();
+      if(!await directorEditing.claim(resource))throw Error('Could not edit the generation card');
+      const input=document.querySelector('[data-model-source]');
+      input.value='cloud';input.dispatchEvent(new Event('change',{bubbles:true}));
+    })()`);
     if(!await js("document.querySelector('[data-card] [data-credential]')?.value===firstKey"))throw Error('New card has no usable AK selector with null default');
     if(!await js("[...document.querySelector('[data-card] [data-field=model]').options].some(o=>o.value.startsWith('si:')&&!o.disabled)"))throw Error('No selectable video model');
     await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");

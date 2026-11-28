@@ -125,6 +125,15 @@ app.whenReady().then(async()=>{
     await js("document.querySelector('#close-inference-settings').click();document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='云端接口验证';document.querySelector('#project-form').requestSubmit()");
     await wait("!document.querySelector('#editor').hidden");
     await js("document.querySelector('#add-image').click();document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
+    await js(`(async()=>{
+      for(const id of [...document.querySelectorAll('[data-model-source]')].map(input=>input.closest('[data-card]').dataset.card)){
+        const picker=()=>document.querySelector('[data-card="'+id+'"] [data-model-source]');
+        picker().focus();
+        if(!await directorEditing.claim('card:'+id))throw Error('Could not edit the generation card');
+        const input=picker();
+        input.value='cloud';input.dispatchEvent(new Event('change',{bubbles:true}));
+      }
+    })()`);
     await js(`window.selectCloud=(index,id)=>{const c=document.querySelectorAll('[data-card]')[index],s=c.querySelector('[data-field=model]');s.value=id;s.dispatchEvent(new Event('change',{bubbles:true}));};window.setCloud=(index,key,value)=>{const el=document.querySelectorAll('[data-card]')[index].querySelector('[data-field='+key+']');el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));};selectCloud(0,'si:dola-seedream-5-0-pro-260628');selectCloud(1,'si:dreamina-seedance-2-0-260128-max');setCloud(0,'prompt','静物摄影');setCloud(1,'prompt','电影镜头');`);
     await js("document.querySelectorAll('[data-card]')[0].querySelector('[data-mode=image]').click();(()=>{const input=document.querySelectorAll('[data-card]')[0].querySelector('.cloud-upload'),dt=new DataTransfer();dt.items.add(new File(['test'],'ref.png',{type:'image/png'}));input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));})()");
     await wait("document.querySelectorAll('[data-card]')[0].querySelector('[data-field=image_urls]')?.value.includes('https://cdn.example.com/smoke/tencent/')");

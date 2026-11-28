@@ -44,6 +44,14 @@ app.whenReady().then(async()=>{
     })()`);
     await wait("!document.querySelector('#editor').hidden");
     await js("document.querySelector('#add-image').click();document.querySelector('#fit-cards').click()");
+    await js(`(async()=>{
+      const picker=document.querySelector('[data-model-source]');
+      const resource='card:'+picker.closest('[data-card]').dataset.card;
+      picker.focus();
+      if(!await directorEditing.claim(resource))throw Error('Could not edit the generation card');
+      const input=document.querySelector('[data-model-source]');
+      input.value='cloud';input.dispatchEvent(new Event('change',{bubbles:true}));
+    })()`);
     await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");
     await js(`(()=>{const model=document.querySelector('[data-field=model]');model.value='si:gpt-image-2.5-flare';model.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     await wait("!!document.querySelector('[data-field=quality]')");
