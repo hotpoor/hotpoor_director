@@ -16,9 +16,40 @@
   if(typeof document==='undefined')return;
   const global$=s=>document.querySelector(s), studio=window.directorStudio;
   const instances=new Map();let synchronized=false,syncClock=null,coordinating=false,audioChoice='auto',activeAudioKey='main';
+  let activeEditKey='main', splitPending=false;
   const workspace=document.createElement('section');workspace.id='timeline-workspace';workspace.hidden=true;
   workspace.innerHTML='<header class="tl-workspace-tools"><button id="tl-new">＋ 新时间轴</button><label><input id="tl-sync-all" type="checkbox">同步播放 / 定位</label><button id="tl-compare">PIN 对比窗</button><label>声音<select id="tl-audio"><option value="main">时间轴 1</option><option value="none">全部静音</option><option value="all">全部混音</option></select></label><button id="tl-hide-all" class="quiet">收起全部</button></header><div id="tl-sequences"></div>';
   global$('.canvas-bottom').before(workspace);
+  function timelineFor(target){
+    const key=target?.closest?.('.timeline-panel')?.dataset.editResource?.slice('timeline:'.length);
+    return instances.get(key);
+  }
+  function rememberActiveTimeline(event){
+    const timeline=timelineFor(event.target);
+    if(timeline)activeEditKey=timeline.key;
+  }
+  document.addEventListener('pointerdown',rememberActiveTimeline,true);
+  document.addEventListener('focusin',rememberActiveTimeline,true);
+  document.addEventListener('keydown',async event=>{
+    if((event.code!=='KeyB'&&event.key.toLowerCase()!=='b')||!(event.metaKey||event.ctrlKey)||
+        event.shiftKey||event.altKey||event.isComposing||event.defaultPrevented||workspace.hidden||global$('#editor').hidden||
+        global$('dialog[open]')||event.target?.closest?.('input,textarea,select,[contenteditable]'))return;
+    const active=instances.get(activeEditKey);
+    const timeline=timelineFor(event.target)||(active?.panel.hidden?null:active)||[...instances.values()].find(item=>!item.panel.hidden);
+    if(!timeline||timeline.panel.hidden||!timeline.editable())return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if(event.repeat||splitPending)return;
+    const project=studio.currentProject();
+    const cut=timeline.position();
+    splitPending=true;
+    try{
+      if(window.directorEditing&&!await window.directorEditing.claim(timeline.panel.dataset.editResource))return;
+      if(studio.currentProject()===project&&instances.get(timeline.key)===timeline&&!workspace.hidden&&!timeline.panel.hidden){
+        timeline.splitClip(cut);
+      }
+    }finally{splitPending=false;}
+  },true);
   const toggle=document.createElement('button');toggle.id='toggle-timeline';toggle.className='quiet';toggle.textContent='时间轴';global$('.canvas-bottom').prepend(toggle);
   const wall=document.createElement('section');wall.id='tl-pin-wall';wall.hidden=true;
   wall.innerHTML='<header><strong>PIN · 时间轴对比</strong><label>布局 <input id="tl-pin-rows" type="number" min="1" max="16" step="1" value="1" aria-label="PIN 布局行数"> 行 × <input id="tl-pin-cols" type="number" min="1" max="16" step="1" value="2" aria-label="PIN 布局列数"> 列</label><output id="tl-pin-count"></output><label>声音<select id="tl-pin-audio"></select></label><button id="tl-pin-play">同步播放 / 暂停</button><button id="tl-pin-close" class="quiet">✕</button></header><div id="tl-pin-grid"></div>';
@@ -144,10 +175,10 @@
     }catch(e){if(project()===p)notice(e.message);}finally{probe.removeAttribute('src');probe.load();adding=false;if(project()===p)$('#tl-add').disabled=!editable();}
   };
   $('#tl-subtitle').onclick=()=>mutate(t=>{if(t.subtitles.length>=2000)return notice('最多 2000 条字幕');const c=t.clips.find(c=>c.id===selected)||activeClip(t,position);const s={id:uid(),text:'输入字幕',mode:c?'follow':'absolute',start:c?Math.max(0,Math.min(position-c.start,c.duration-.04)):Math.min(position,86397),duration:c?Math.min(3,c.duration-Math.max(0,Math.min(position-c.start,c.duration-.04))):3,...(c?{clip_id:c.id}:{})};t.subtitles.push(s);selected=s.id;});
-  function splitClip(){
+  function splitClip(cut=position){
     if(!editable()||drag)return;
     stop();
-    const t=data(),cut=position;
+    const t=data();
     const clip=t.clips.find(c=>c.id===selected&&cut>=c.start&&cut<c.start+c.duration)||activeClip(t,cut);
     if(!clip)return notice('请把播放线移到要切分的视频片段内');
     const offset=cut-clip.start,remaining=clip.duration-offset;
@@ -169,17 +200,11 @@
     if(subtitles.length>2000)return notice('时间轴最多 2000 条字幕');
     try{check({...t,clips,subtitles});}
     catch(err){notice(err.message);return;}
-    mutate(sequence=>{Object.assign(sequence,{clips,subtitles});selected=right.id;});
+    mutate(sequence=>{Object.assign(sequence,{clips,subtitles});selected=right.id;position=cut;});
     scroll.focus({preventScroll:true});
     notice(`已在 ${cut.toFixed(2)} 秒切分片段`);
   }
-  $('#tl-split').onclick=splitClip;
-  panel.addEventListener('keydown',e=>{
-    if(e.key.toLowerCase()!=='b'||e.shiftKey||e.defaultPrevented||e.isComposing||!(e.ctrlKey||e.metaKey)||e.altKey||
-        e.target.closest('input, textarea, select, [contenteditable]')||!editable())return;
-    e.preventDefault();
-    if(!e.repeat)splitClip();
-  });
+  $('#tl-split').onclick=()=>splitClip();
   $('#tl-snap').onchange=e=>mutate(t=>t.snap=e.target.checked);
   const setStart=n=>{if(Number.isFinite(n)&&n>=0&&n<=86400)mutate(t=>t.start=n);else render();};
   $('#tl-start').onchange=e=>setStart(Number(e.target.value));$('#tl-set-start').onclick=()=>setStart(position);
@@ -240,10 +265,11 @@
     frame=requestAnimationFrame(tick);
   };
   $('#tl-play').onclick=play;
-  const instance={...core,key,panel,video,monitor,home,pin,audioStatus,name,data,render,show,seek,stop,play,end,busy:()=>!!drag,position:()=>position,playing:()=>playing,destroy(){coordinating=true;stop();coordinating=false;video.onloadedmetadata=null;video.onerror=null;video.removeAttribute('src');video.load();monitor.remove();panel.remove();}};
+  const instance={...core,key,panel,video,monitor,home,pin,audioStatus,name,data,render,show,seek,stop,play,end,editable,splitClip,busy:()=>!!drag,position:()=>position,playing:()=>playing,destroy(){coordinating=true;stop();coordinating=false;video.onloadedmetadata=null;video.onerror=null;video.removeAttribute('src');video.load();monitor.remove();panel.remove();}};
   instances.set(key,instance);return instance;
   }
   function rebuild(){
+    activeEditKey='main';
     syncClock=null;activeAudioKey='main';coordinating=true;for(const i of instances.values())i.destroy();instances.clear();coordinating=false;pinned=new Set(['main']);
     createSequence();for(const t of studio.currentProject()?.body.canvas.timelines||[])createSequence(t.id);
     if(instances.size>1)pinned.add([...instances.keys()][1]);refreshAudio();coordinating=true;for(const i of instances.values()){i.render();i.seek(i.data().start);}coordinating=false;if(!workspace.hidden)showAll();updateWall();

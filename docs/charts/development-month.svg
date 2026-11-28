@@ -121,10 +121,10 @@
 <rect x="300" y="333" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="307" y="348" font-size="11" fill="#1f2328">27</text>
 </g>
-<g><title>2026-11-28：2 条开发记录</title>
+<g><title>2026-11-28：3 条开发记录</title>
 <rect x="368" y="333" width="54" height="48" rx="5" fill="#9be9a8" stroke="#d1d9e0"/>
 <text x="375" y="348" font-size="11" fill="#1f2328">28</text>
-<text x="395" y="369" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">2</text>
+<text x="395" y="369" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">3</text>
 </g>
 <g><title>2026-11-29：晚于最新记录日期</title>
 <rect x="436" y="333" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
@@ -134,7 +134,7 @@
 <rect x="28" y="391" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
 <text x="35" y="406" font-size="11" fill="#1f2328">30</text>
 </g>
-<text x="540" y="136" font-size="36" font-weight="600">7</text>
+<text x="540" y="136" font-size="36" font-weight="600">8</text>
 <text x="540" y="159" font-size="13" fill="#59636e">本月开发记录</text>
 <text x="540" y="207" font-size="28" font-weight="600">2</text>
 <text x="540" y="230" font-size="13" fill="#59636e">有记录的日期</text>

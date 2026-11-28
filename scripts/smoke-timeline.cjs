@@ -5,14 +5,14 @@ const fs=require('node:fs'),path=require('node:path'),readline=require('node:rea
 app.commandLine.appendSwitch('mute-audio'); // Decode the tone fixture without playing test sound on the host.
 const root=path.resolve(__dirname,'..');fs.mkdirSync(path.join(root,'.test-data'),{recursive:true});
 const directory=fs.mkdtempSync(path.join(root,'.test-data','timeline-ui-'));
-app.setPath('userData',path.join(directory,'profile'));let backend,failed=false;
+app.setPath('userData',path.join(directory,'profile'));let backend,win,failed=false;
 app.whenReady().then(async()=>{
   backend=spawn(path.join(root,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python'),['tests/inference_backend.py','serve','--port','0','--desktop'],{cwd:root,stdio:['pipe','pipe','pipe'],env:{...process.env,DIRECTOR_DATA_DIR:directory,DIRECTOR_BOOTSTRAP_TOKEN:'sync-ui-fixture'}});
   backend.stderr.on('data',d=>process.stderr.write(d));
   try{
     const port=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Backend timeout')),60000);readline.createInterface({input:backend.stdout}).on('line',line=>{try{const v=JSON.parse(line);if(v.event==='ready'){clearTimeout(timer);resolve(v.port);}}catch{}});backend.once('exit',()=>reject(Error('Backend exited')));});
     const origin='http://127.0.0.1:'+port;
-    const win=new BrowserWindow({width:1440,height:1080,show:false,webPreferences:{contextIsolation:true,sandbox:true,backgroundThrottling:false}});
+    win=new BrowserWindow({width:1440,height:1080,show:false,webPreferences:{contextIsolation:true,sandbox:true,backgroundThrottling:false}});
     const errors=[];win.webContents.on('console-message',(_e,level,msg)=>{if(level>=3)errors.push(msg);});
     const js=code=>win.webContents.executeJavaScript(code,true);
     const wait=async code=>{for(let n=0;n<200;n++){if(await js(code))return;await new Promise(r=>setTimeout(r,100));}throw Error('Timeout: '+code);};
@@ -46,12 +46,28 @@ with av.open(sys.argv[1],'w') as c:
         await js("document.querySelector('#tl-add').click()");
         await wait(`directorTimeline.data().clips.length===${count}`);
       }
-      const press=(modifier,seconds)=>js(`directorTimeline.seek(${seconds});document.querySelector('#tl-scroll').dispatchEvent(new KeyboardEvent('keydown',{key:'b',${modifier}:true,bubbles:true,cancelable:true}));true`);
-      // The second clip is still selected, but the playhead is inside the first clip.
-      await press('metaKey',2);
+      await js("document.querySelector('#copy-project-id').focus()");
+      await wait("!directorEditing.held().includes('timeline:main')");
+      const debuggerClient=win.webContents.debugger;
+      debuggerClient.attach('1.3');
+      const press=async(modifiers,seconds)=>{
+        await js(`directorTimeline.seek(${seconds});true`);
+        const key={key:'b',code:'KeyB',windowsVirtualKeyCode:66,modifiers};
+        await debuggerClient.sendCommand('Input.dispatchKeyEvent',{type:'rawKeyDown',...key});
+        await debuggerClient.sendCommand('Input.dispatchKeyEvent',{type:'keyUp',...key});
+      };
+      // Focus is outside the timeline and the lease has been released.
+      // The second clip is selected, while the playhead is in the first clip.
+      await press(4,2); // Meta
       await wait("directorTimeline.data().clips.map(c=>c.start).join(',')==='0,2,6'");
-      await press('ctrlKey',8);
+      await js("document.querySelector('#tl-start').focus()");
+      await press(2,4); // Ctrl while the editing input is focused.
+      if(!await js("directorTimeline.data().clips.length===3"))throw Error('Shortcut consumed a text-field key');
+      await js("document.querySelector('#copy-project-id').focus()");
+      await wait("!directorEditing.held().includes('timeline:main')");
+      await press(2,8); // Ctrl
       await wait("directorTimeline.data().clips.map(c=>c.start).join(',')==='0,2,6,8'");
+      debuggerClient.detach();
       await js("directorStudio.save()");
       await js("directorStudio.openProject(directorStudio.currentProject().block_id)");
       if(!await js("directorTimeline.data().clips.map(c=>c.in).join(',')==='0,2,0,2'"))throw Error('Shortcut splits lost their source offsets');
@@ -167,5 +183,5 @@ with av.open(sys.argv[1],'w') as c:
     if(errors.length)throw Error(errors.join('\n'));
     console.log('Timeline passed: append, actual pointer drag, overlap, snap, follow/absolute captions, save/reopen, preview. Screenshot: '+path.join(directory,'timeline.png'));
   }catch(e){failed=true;console.error(e.stack||e);}
-  finally{if(backend&&backend.exitCode===null){backend.stdin.end('shutdown\n');await new Promise(resolve=>backend.once('exit',resolve));}app.exit(failed?1:0);}
+  finally{if(win&&!win.isDestroyed())win.destroy();if(backend&&backend.exitCode===null){backend.stdin.end('shutdown\n');await new Promise(resolve=>backend.once('exit',resolve));}app.exit(failed?1:0);}
 });

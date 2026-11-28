@@ -54,6 +54,7 @@
   function gate(event){
     const key=resource(event.target);if(!key||!editable())return;
     if(event.target.closest('video,audio,[data-tl=play],[data-tl=home],[data-tl=close]'))return;
+    if(event.type==='pointerdown'&&event.target.closest('[data-tl=scroll]')&&!event.target.closest('[data-id],[data-tl=origin]'))return;
     if(event.type==='keydown'&&(event.key==='Tab'||event.key==='Escape'))return;
     if(!mine(key)||!online){event.preventDefault();event.stopImmediatePropagation();void claim(key);label.textContent=leases[key]?.client!==client&&leases[key]?.expires>Date.now()/1000?leases[key].login+' 正在编辑':'正在取得编辑权限，请稍后操作';}
   }
