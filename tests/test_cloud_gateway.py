@@ -422,6 +422,28 @@ def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
     keys(editor['config'],'editor-key')
     settings=c.get('/hotpoor/director/api/settings/service-inference');assert 'editor-key' in settings.text and 'owner-key' not in settings.text
     launch=Mock();monkeypatch.setattr(editor['inference_manager'],'launch',launch)
+    keys_path = '/hotpoor/director/auth/keys'
+    sync_key = c.post(keys_path, json={'name':'Sync key','expires_at':None}).json()
+    generation_key = c.post(keys_path, json={'name':'Generation key','scope':'generation','expires_at':None}).json()
+    assert sync_key['scope']=='sync' and generation_key['scope']=='generation'
+    listed = {key['label']:key for key in c.get(keys_path).json()['keys']}
+    assert listed['Sync key']['scope']=='sync' and listed['Generation key']['scope']=='generation'
+    reveal_path = keys_path + '/' + listed['Generation key']['key_id'] + '/reveal'
+    assert c.post(reveal_path, json={}).json()['access_key']==generation_key['access_key']
+    c.cookies.clear(); c.headers.clear(); c.headers['Authorization']='Bearer '+sync_key['access_key']
+    denied = c.post(route+'/generate',json=payload)
+    assert denied.status_code==403 and '生成 API' in denied.text
+    c.headers['Authorization']='Bearer '+generation_key['access_key']
+    assert c.post('/hotpoor/director/api/settings/service-inference',json={}).status_code==403
+
+    members_path = '/hotpoor/director/api/collaboration/'+pid+'/members'
+    for can_generate in (False, True):
+        login(c,users[0])
+        assert c.post(members_path,json={'login':users[1]['login'],'role':'editor','can_generate':can_generate}).status_code==200
+        c.cookies.clear(); c.headers.clear(); c.headers['Authorization']='Bearer '+generation_key['access_key']
+        if not can_generate:
+            assert c.post(route+'/generate',json=payload).status_code==403
+    launch.assert_not_called()
     generated=c.post(route+'/generate',json=payload);assert generated.status_code==200,generated.text
     body=generated.json()['body'];assert body['credential_id']=='editor-key' and body['credential_owner']==users[1]['user_id']
     assert body['owner_id']==users[0]['user_id'] and body['created_by']['user_id']==users[1]['user_id']
