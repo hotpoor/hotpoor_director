@@ -247,15 +247,29 @@ def ltx_workflow(mode, p, refs, job_id):
 
 
 class ModelsHandler(PrivateHandler):
-    async def get(self):
+    async def get(self, project_id=None):
+        from backend.canvas_resources import load as load_canvas_resources, selected_generation_keys
+        from backend.inference import load_keys, keys_view, model_access, enabled_ids
+
+        settings = self.settings
+        key_ids = None
+        if project_id is not None:
+            if not settings['config'].get('cloud_mode') or self.collaboration_project != project_id:
+                raise tornado.web.HTTPError(404)
+            if self.collaboration_role not in ('owner', 'editor', 'admin'):
+                self.finish({'models': MODELS, 'online': False, 'inference_credentials': {'keys': []}})
+                return
+            owner_settings = self.application.settings
+            key_ids = load_canvas_resources(owner_settings['config'], project_id).get('generation_key_ids')
+            if key_ids:
+                settings = owner_settings
         try:
             await asyncio.wait_for(comfy_at(endpoint(self.settings), '/system_stats'), 3)
             online = True
         except (HTTPClientError, OSError, asyncio.TimeoutError):
             online = False
-        from backend.inference import load_keys,keys_view,model_access,enabled_ids
-        allowed,error=await model_access(self.settings['config'],self.settings['inference_manager'],all_keys=True)
-        credentials=load_keys(self.settings['config'])
+        allowed,error=await model_access(settings['config'],settings['inference_manager'],all_keys=True,key_ids=key_ids)
+        credentials=selected_generation_keys(load_keys(settings['config']),key_ids)
         models=[{**m,'credential_ids':[p['id'] for p in credentials['keys'] if p['id'] in enabled_ids(credentials) and m.get('remote_model') in {x['id'] for x in p.get('models') or []}], 'available':m.get('provider')!='service-inference' or m['remote_model'] in allowed} for m in MODELS]
         self.finish({'models':models,'online':online,'inference_configured':bool(credentials['keys']),'inference_credentials':keys_view(credentials),'model_error':error})
 
@@ -550,11 +564,31 @@ class HistoryHandler(PrivateHandler):
 
 
 class OutputHandler(PrivateHandler):
-    async def get(self, job_id, index):
-        row = await owned(self.jobs, job_id, self.owner, 'generation')
+    async def get(self, job_id, index, poster=None):
+        if poster:
+            from backend.video_posters import read_poster_record
+
+            row = await read_poster_record(self.jobs, job_id, self.owner, 'generation')
+        else:
+            row = await owned(self.jobs, job_id, self.owner, 'generation')
         outputs = row['body'].get('outputs', [])
         if int(index) >= len(outputs):
             raise tornado.web.HTTPError(404)
+        if poster:
+            from backend.video_posters import serve_cloud_poster, serve_poster
+
+            output = outputs[int(index)]
+            source = output.get('remote_url')
+            if source and row['body'].get('type') == 'video':
+                body = row['body']
+                media_owner = self.owner if body.get('storage_owner') else body.get('credential_owner', self.owner)
+                await serve_cloud_poster(self, source, media_owner)
+                return
+            filename = output.get('filename', '')
+            if row['body'].get('provider') != PROVIDER or not re.fullmatch(r'[0-9a-f]{32}-\d+\.mp4', filename):
+                raise tornado.web.HTTPError(404)
+            await serve_poster(self, 'generated', filename)
+            return
         if outputs[int(index)].get('remote_url', '').startswith(('https://','/api/storage/uploads/')):
             self.redirect(outputs[int(index)]['remote_url']); return
         if row['body'].get('provider') == PROVIDER:

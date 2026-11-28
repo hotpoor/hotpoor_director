@@ -214,16 +214,36 @@ def test_user_selected_key_expiration_and_management(gateway):
     for label, expiration in [('permanent', None), ('calendar date', expires)]:
         response = c.post(route, json={'name': label, 'expires_at': expiration})
         assert response.status_code == 200, response.text
+        assert response.headers['cache-control'] == 'no-store'
         assert response.json()['expires_at'] == expiration
         tokens.append(response.json()['access_key'])
-    listed = c.get(route).json()['keys']
+    import director
+    saved_id, legacy_id = uuid.uuid4().hex, uuid.uuid4().hex
+    with app.db() as db:
+        for identifier, label, token in [(saved_id, 'saved sync', director.saved_sync_key(saved_id)),
+                                         (legacy_id, 'legacy sync', 'hpd_old-random-test-key')]:
+            db.execute('INSERT INTO director.access_keys(key_id,token_hash,user_id,login,label) VALUES(%s,%s,%s,%s,%s)',
+                       (identifier, app.digest(token), users[0]['user_id'], users[0]['login'], label))
+    listing = c.get(route)
+    listed = listing.json()['keys']
+    assert all('token_hash' not in k and 'access_key' not in k for k in listed)
+    assert all(token not in listing.text for token in tokens)
     permanent = next(k for k in listed if k['label'] == 'permanent')
     dated = next(k for k in listed if k['label'] == 'calendar date')
     assert permanent['expires_at'] is None and dated['expires_at'] == expires
+    assert permanent['can_reveal'] and dated['can_reveal']
+    assert next(k for k in listed if k['key_id'] == saved_id)['can_reveal']
+    assert not next(k for k in listed if k['key_id'] == legacy_id)['can_reveal']
+    reveal = route + '/' + permanent['key_id'] + '/reveal'
+    found = c.post(reveal, json={})
+    assert found.json()['access_key'] == tokens[0] and found.headers['cache-control'] == 'no-store'
+    assert c.post(route + '/' + saved_id + '/reveal', json={}).json()['access_key'] == director.saved_sync_key(saved_id)
+    assert c.post(route + '/' + legacy_id + '/reveal', json={}).status_code == 409
     for token in tokens:
         c.cookies.clear(); c.headers.clear(); c.headers['Authorization'] = 'Bearer ' + token
         assert c.get('/hotpoor/director/api/me').status_code == 200
     login(c, users[1])
+    assert c.post(reveal, json={}).status_code == 404
     endpoint = route + '/' + permanent['key_id'] + '/expiration'
     assert c.post(endpoint, json={'expires_at': expires}).status_code == 404
     login(c, users[0])
@@ -235,6 +255,7 @@ def test_user_selected_key_expiration_and_management(gateway):
     assert c.get('/hotpoor/director/api/me').status_code == 401
     login(c, users[0])
     assert c.post(route + '/' + permanent['key_id'] + '/revoke', json={}).status_code == 200
+    assert c.post(reveal, json={}).status_code == 404
     assert c.post(endpoint, json={'expires_at': None}).status_code == 404
     c.cookies.clear(); c.headers.clear(); c.headers['Authorization'] = 'Bearer ' + tokens[0]
     assert c.get('/hotpoor/director/api/me').status_code == 401
@@ -264,14 +285,14 @@ def test_cloud_upload_is_remote_only(gateway):
 def test_cloud_generation_result_never_writes_media(tmp_path, monkeypatch):
     import asyncio
     import base64
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from backend.inference import InferenceManager
     from backend import sync
     raw = b'\x89PNG\r\n\x1a\nfixture'
     upload = AsyncMock(return_value={'url': 'https://cdn.example.com/generated.png', 'sha256': 'a'*64})
     monkeypatch.setattr(sync, 'upload_bytes', upload)
-    manager = SimpleNamespace(config={'cloud_mode': True, 'data_dir': tmp_path, 'storage_transport': AsyncMock()}, update=AsyncMock())
+    manager = InferenceManager({'cloud_mode': True, 'data_dir': tmp_path, 'storage_transport': AsyncMock()}, None)
+    monkeypatch.setattr(manager, 'update', AsyncMock())
     outputs = asyncio.run(InferenceManager.store_outputs(manager, uuid.uuid4().hex, {'type': 'image'}, [{'b64_json': base64.b64encode(raw).decode()}]))
     assert outputs[0]['remote_url'].startswith('https://cdn.') and 'filename' not in outputs[0]
     assert list(tmp_path.iterdir()) == []
@@ -362,6 +383,144 @@ def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
     launch.assert_called_once();assert 'secret' not in generated.text
     with app.db('xialiwei_api'+str(int(payload['request_id'],16)%2+1)) as db:
         db.execute("UPDATE director.entities SET body=body || %s WHERE block_id=%s",(json.dumps({'status':'failed'}),payload['request_id']))
+
+
+def test_canvas_resources_are_available_to_editors_without_sharing_secrets(gateway, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from psycopg.types.json import Jsonb
+    import director
+    from backend import cloud_storage, inference, management
+
+    client, app, (owner, editor) = gateway
+    base = '/hotpoor/director/api/'
+    model_id = 'si:dreamina-seedance-2-0-260128-max'
+    card_id = uuid.uuid4().hex
+    login(client, owner)
+    project = client.post(base + 'projects', json={'title': '画布共享资源', 'canvas': {'viewport': {'x': 0, 'y': 0, 'zoom': 1},
+        'cards': [{'id': card_id, 'type': 'video', 'mode': 'text', 'x': 0, 'y': 0, 'w': 500, 'h': 600}]}})
+    assert project.status_code == 200, project.text
+    pid = project.json()['block_id']
+    route = base + 'projects/' + pid
+    resources = route + '/resources'
+    membership = base + 'collaboration/' + pid + '/members'
+    login(client, editor)
+    assert client.get(base + 'projects').status_code == 200
+    login(client, owner)
+    owner_runtime = director.runtime.apps[owner['user_id']]['app'].settings
+    editor_runtime = director.runtime.apps[editor['user_id']]['app'].settings
+    owner_config = owner_runtime['config']
+    editor_config = editor_runtime['config']
+
+    def generation_keys(config, ids):
+        inference.save_keys(config, {'active_key_id': ids[0], 'keys': [
+            {'id': key, 'name': key, 'api_key': key + '-secret', 'models': [
+                {'id': inference.BY_ID[model_id]['remote_model'], 'type': 'video'}]} for key in ids]})
+
+    generation_keys(owner_config, ['private-owner', 'canvas-generation'])
+    generation_keys(editor_config, ['private-editor'])
+    management.save_keys(owner_config, {'active_key_id': 'private-management', 'keys': [
+        {'id': key, 'name': key, 'organization_id': 'org-' + key, 'api_key': 'sk-mgmt-v1-' + key + '-secret'}
+        for key in ('private-management', 'canvas-management')]}, management.FILE)
+    storage = cloud_storage.normalize({'provider': 'qiniu', 'bucket_name': 'canvas-test', 'region': 'z0',
+        'domain': 'https://cdn.example.com', 'access_mode': 'private', 'access_key_id': 'canvas-access',
+        'access_key_secret': 'canvas-storage-secret', 'name': '画布 Bucket'})
+    cloud_storage.save(owner_config, {'active_profile_id': None, 'profiles': {'canvas-bucket': storage}})
+    cloud_storage.save(editor_config, {'active_profile_id': None, 'profiles': {}})
+    bindings = {'generation_key_ids': ['canvas-generation'], 'management_key_id': 'canvas-management', 'storage_profile_id': 'canvas-bucket'}
+    saved = client.post(resources, json=bindings)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['bindings'] == bindings and '-secret' not in saved.text
+    other = client.post(base + 'projects', json={'title': '另一个画布'}).json()['block_id']
+    assert client.post(base + 'collaboration/' + other + '/members',
+                       json={'login': editor['login'], 'role': 'editor'}).status_code == 200
+
+    def invite(role, generate=False):
+        login(client, owner)
+        assert client.post(membership, json={'login': editor['login'], 'role': role, 'can_generate': generate}).status_code == 200
+        login(client, editor)
+        client.headers['X-Director-Project'] = pid
+
+    invite('editor')
+    assert client.get(resources).status_code == 403
+    assert client.post(resources, json={}).status_code == 403
+    models = client.get(route + '/models')
+    assert models.status_code == 200, models.text
+    assert [key['id'] for key in models.json()['inference_credentials']['keys']] == ['canvas-generation']
+    assert 'secret' not in models.text
+    personal = client.get(base + 'settings/service-inference')
+    assert 'private-editor' in personal.text and 'canvas-generation' not in personal.text
+    other_models = client.get(base + 'projects/' + other + '/models').json()
+    assert [key['id'] for key in other_models['inference_credentials']['keys']] == ['private-editor']
+    assert client.get(base + 'projects/' + other + '/resources/report').status_code == 400
+    payload = {'request_id': uuid.uuid4().hex, 'card_id': card_id, 'model': model_id, 'mode': 'text', 'prompt': '画布任务'}
+    assert client.post(route + '/generate', json=payload).status_code == 403
+
+    report_api = AsyncMock(side_effect=[{'totalCostUsd': '1.50'}, {'breakdown': []}, {'rows': []}])
+    monkeypatch.setattr(management, 'api', report_api)
+    report = client.get(resources + '/report?period=7d')
+    assert report.status_code == 200, report.text
+    assert report.json()['total_cost_usd'] == '1.50'
+    assert {call.args[0] for call in report_api.await_args_list} == {'sk-mgmt-v1-canvas-management-secret'}
+    assert 'secret' not in report.text and 'private-management' not in report.text
+
+    invite('editor', True)
+    launch = Mock()
+    monkeypatch.setattr(owner_runtime['inference_manager'], 'launch', launch)
+    assert client.post(route + '/generate', json={**payload, 'credential_id': 'private-owner'}).status_code == 400
+    result = client.post(route + '/generate', json=payload)
+    assert result.status_code == 200, result.text
+    job = result.json()['body']
+    assert job['credential_id'] == 'canvas-generation' and job['credential_owner'] == owner['user_id']
+    assert job['storage_profile_id'] == 'canvas-bucket' and job['storage_owner'] == owner['user_id']
+    assert job['created_by']['user_id'] == editor['user_id']
+    assert 'secret' not in result.text
+    launch.assert_called_once()
+
+    sign = Mock(return_value={'method': 'POST', 'url': 'https://upload.qiniup.com'})
+    verify = Mock()
+    read = Mock(return_value='https://cdn.example.com/signed.png')
+    monkeypatch.setattr(cloud_storage, 'sign_upload', sign)
+    monkeypatch.setattr(cloud_storage, 'verify_object', verify)
+    monkeypatch.setattr(cloud_storage, 'sign_read', read)
+    upload = client.post(base + 'storage/uploads', json={'name': 'canvas.png', 'size': 10, 'mime': 'image/png', 'md5': uuid.uuid4().hex})
+    assert upload.status_code == 200, upload.text
+    upload_route = base + 'storage/uploads/' + upload.json()['upload_id']
+    confirm = client.post(upload_route + '/confirm', json={})
+    assert confirm.status_code == 200, confirm.text
+    private_read = client.get(upload_route + '/read', follow_redirects=False)
+    assert private_read.status_code == 302, private_read.text
+    assert all(mock.call_args.args[0]['access_key_secret'] == 'canvas-storage-secret' for mock in (sign, verify, read))
+
+    job_id = payload['request_id']
+    qiniu = Mock()
+    qiniu.stat.return_value = ({'fsize': 10}, SimpleNamespace(status_code=200))
+    qiniu_manager = Mock(return_value=qiniu)
+    monkeypatch.setattr(cloud_storage, 'qiniu_manager', qiniu_manager)
+    archived = client.portal.call(owner_runtime['inference_manager'].store_outputs, job_id, job, ['https://results.example.com/video.mp4'])
+    assert qiniu_manager.call_args.args[0]['access_key_secret'] == 'canvas-storage-secret'
+    assert client.get(base.removesuffix('api/') + archived[0]['remote_url'].lstrip('/'), follow_redirects=False).status_code == 302
+    with app.db('xialiwei_api' + str(int(job_id, 16) % 2 + 1)) as db:
+        db.execute('UPDATE director.entities SET body=body || %s WHERE block_id=%s',
+                   (Jsonb({'status': 'completed', 'remote_task_id': 'canvas-video-task'}), job_id))
+    provider = AsyncMock(return_value={})
+    monkeypatch.setattr(inference, 'api', provider)
+    cost_route = base + 'generations/' + job_id + '/cost'
+    assert client.post(cost_route, json={}).status_code == 200
+    assert provider.await_args.args[0] == 'canvas-generation-secret'
+    login(client, owner)
+    assert client.post(cost_route, json={}).status_code == 200
+
+    invite('viewer')
+    assert not client.get(route + '/models').json()['inference_credentials']['keys']
+    assert client.get(resources + '/report', headers={'X-Director-Project-Role': 'owner'}).status_code == 403
+    assert client.post(cost_route, json={}).status_code == 403
+    assert client.post(base + 'storage/uploads', json={}).status_code == 403
+    login(client, owner)
+    assert client.post(membership + '/' + editor['user_id'], json={}).status_code == 200
+    login(client, editor)
+    assert client.get(route + '/models').status_code == 404
+    assert client.get(resources + '/report').status_code == 404
 
 
 def test_anonymous_public_share_read_only_and_resource_scope(gateway):

@@ -117,10 +117,24 @@ class ManagementTestHandler(PrivateHandler):
 
 
 class ManagementReportHandler(PrivateHandler):
-    async def get(self):
-        config = self.settings['config']; value = load(config)
+    async def get(self, project_id=None):
+        from backend.canvas_resources import load as load_canvas_resources
+
+        config = self.settings['config']
+        shared_id = ''
+        if project_id is not None:
+            if not config.get('cloud_mode') or self.collaboration_project != project_id:
+                raise tornado.web.HTTPError(404)
+            if self.collaboration_role not in ('owner', 'editor', 'admin'):
+                raise tornado.web.HTTPError(403, reason='仅画布编辑成员可查询组织费用')
+            shared_id = load_canvas_resources(config, project_id).get('management_key_id')
+            if not shared_id:
+                raise tornado.web.HTTPError(400, reason='请联系所有者为画布绑定管理 AK')
+        value = load(config)
         generation_id = self.get_argument('generation_key_id', '')
-        if generation_id:
+        if shared_id:
+            profile = key_profile(value, shared_id)
+        elif generation_id:
             generation = key_profile(load_keys(config), generation_id)
             if not generation:
                 raise tornado.web.HTTPError(404, reason='生成 AK 配置不存在')
@@ -147,7 +161,7 @@ class ManagementReportHandler(PrivateHandler):
                 raise tornado.web.HTTPError(400, reason='请提供有效的开始、结束日期（UTC）')
             query = {'from': start, 'to': end}
         suffix = '?' + urlencode(query)
-        if generation_id:
+        if shared_id or generation_id:
             self.finish(await self.report_profile(profile, suffix)); return
         organizations={}
         for p in value['keys']:

@@ -36,6 +36,18 @@ async def fake_api(key,path,data=None):
     if data is None and path.startswith('/v2/video/tasks?'):return {'tasks':[]}
     if path=='/v1/images/generations':
         return {'data':[{'b64_json':base64.b64encode((Path(__file__).resolve().parent.parent/'assets/icon.png').read_bytes()).decode(),'output_format':'png'}]*data.get('sequential_image_generation_options',{}).get('max_images',1), 'usage':{'generated_images':1,'total_tokens':16}}
+    if path=='/omni-video/kling-4.0-cn' and data is not None:
+        if key!='second-ui-key-not-real':
+            raise inference.ProviderError('Kling fixture received the wrong AK')
+        if data['contents'][1]['type']!='feature_video':
+            raise inference.ProviderError('Kling fixture did not receive the reference video')
+        if not data.get('options',{}).get('external_task_id') or data['settings'].get('dynamic_range')!='hdr':
+            raise inference.ProviderError('Kling fixture did not receive the task ID and HDR settings')
+        return {'code':0,'data':{'id':'native-video','status':'submitted'}}
+    if path=='/tasks?task_ids=native-video' and data is None:
+        return {'code':0,'data':[{'id':'native-video','status':'succeeded',
+                                 'outputs':[{'type':'video','url':'https://fixture.example/video.mp4'}],
+                                 'usage':{'output_duration':'10'}}]}
     if data is not None and path.endswith('/video/generate'):
         remote_id='mvt-'+str(len(calls)+1);calls[remote_id]=0
         return {'task':{'id':remote_id,'status':'pending'}}
@@ -77,7 +89,7 @@ inference.download_memory=fake_download_memory
 inference.api=fake_api
 management.api=fake_api
 inference.download=fake_download
-inference.InferenceManager.poll_intervals={'v1':.05,'v2':.05}
+inference.InferenceManager.poll_intervals={'v1':.05,'v2':.05,'kling':.05}
 # Cloud-storage smoke tests exercise real signing; external object services are simulated.
 from backend import cloud_storage
 from types import SimpleNamespace

@@ -33,6 +33,42 @@ app.whenReady().then(async()=>{
     await wait("document.querySelector('#login-panel h2').textContent==='创建第一个账号'");
     await js(`window.smokeApi=async(path,body)=>{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;};void 0;`);
     await js(`(async()=>{await smokeApi('/api/setup',{login:'cloud-ui',password:'cloud-ui-password-123'});await smokeApi('/api/login',{login:'cloud-ui',password:'cloud-ui-password-123'});await window.directorStudio.enter(await smokeApi('/api/me'));})()`);
+    if(process.argv.includes('--kling')){
+      const settings=await js("smokeApi('/api/settings/service-inference',{name:'Kling 国内站',api_key:'second-ui-key-not-real'})");
+      const klingKey=settings.active_key_id;
+      await js('directorStudio.refreshModels()');
+      await js("document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='Kling 验证';document.querySelector('#project-form').requestSubmit()");
+      await wait("!document.querySelector('#editor').hidden");
+      await js("document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
+      await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
+      const cardId=await js("document.querySelector('[data-card]').dataset.card");
+      await js(`document.querySelector('[data-card="${cardId}"] [data-field=model]').focus();directorEditing.claim('card:${cardId}');`);
+      await wait(`directorEditing.held().includes('card:${cardId}') && directorEditing.locks()['card:${cardId}']?.client===directorEditing.client`);
+      await js(`(()=>{
+        const card=document.querySelector('[data-card="${cardId}"]'),credential=card.querySelector('[data-credential]');
+        credential.value='${klingKey}';if(!credential.value)throw Error('Kling credential is missing');
+        credential.dispatchEvent(new Event('change',{bubbles:true}));
+        const select=card.querySelector('[data-field=model]');select.value='si:kling-4.0-cn';
+        if(!select.value)throw Error('Kling CN is missing');
+        select.dispatchEvent(new Event('change',{bubbles:true}));card.querySelector('[data-mode=reference]').click();
+        for(const [key,value] of [['prompt','跟随 @video_1 的镜头'],['video_urls','https://cdn.example/ref.mp4']]){
+          const input=card.querySelector('[data-field='+key+']');input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+        card.querySelector('[data-field=kling_hdr]').click();card.querySelector('.generate').click();
+      })()`);
+      const project=await js("smokeApi('/api/projects').then(r=>r.projects[0])");
+      await wait(`(async()=>{
+        const history=await smokeApi('/api/projects/${project.block_id}/history');
+        const job=history.history.find(h=>h.body.model==='si:kling-4.0-cn');
+        const feedback=document.querySelector('[data-card="${cardId}"] .card-feedback')?.textContent;
+        if(job?.body.status==='failed')throw Error(job.body.error);
+        if(!job&&feedback&&feedback!=='保存并提交…')throw Error(feedback);
+        return job?.body.status==='completed'&&job.body.usage.output_duration==='10';
+      })()`);
+      console.log('Kling CN UI verified: model selection, reference video, HDR, polling and video archive.');
+      win.destroy();
+      return;
+    }
     await js(`window.uploadCalls=[];window.rawFetch=window.fetch;window.fetch=async(url,options)=>{if(String(url).startsWith('https://')&&/qiniup.com|aliyuncs.com|myqcloud.com/.test(String(url))){if(options.credentials!=='omit')throw Error('Direct upload carries cookies');uploadCalls.push({url:String(url),method:options.method,size:options.body instanceof FormData?options.body.get('file').size:options.body.size});return new Response('{}',{status:200});}return rawFetch(url,options);};void 0;`);
     await js(`window.progressStates=[];window.XMLHttpRequest=class{constructor(){this.upload={};this.headers={};}open(method,url){this.method=method;this.url=url;}setRequestHeader(k,v){this.headers[k]=v;}send(body){if(this.withCredentials!==false)throw Error('Upload carries cookies');const size=body instanceof FormData?body.get('file').size:body.size;uploadCalls.push({url:this.url,method:this.method,size});setTimeout(()=>{this.upload.onprogress({lengthComputable:true,loaded:size/2,total:size});progressStates.push(document.querySelector('#upload-progress-stage').textContent);setTimeout(()=>{this.upload.onload();this.status=200;this.onload();},30);},30);}};void 0;`);
     await js("document.querySelector('#open-storage-settings').click()");

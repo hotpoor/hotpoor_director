@@ -14,6 +14,7 @@ from tornado.web import HTTPError
 from backend.inference import (BY_ID, InferenceManager, InferenceSettingsHandler, InferenceTestHandler,
     ProviderError, api, load_key, payload_for, public_url, save_key, serve_output, submit)
 from backend.generation import CancelGenerationHandler, OutputHandler
+from backend.kling_native import submit_path
 
 IMAGE='si:dola-seedream-5-0-pro-260628'
 VIDEO='si:dreamina-seedance-2-0-260128-max'
@@ -52,6 +53,11 @@ def test_h3_video_and_audio_reference_without_image_is_allowed():
 @pytest.mark.parametrize('model',list(BY_ID.values()),ids=list(BY_ID))
 def test_all_documented_models_send_remote_ids_without_local_sampler_parameters(model):
     payload=payload_for(model,'text',{'prompt':'a film scene','duration':5})
+    if model.get('native_api') == 'kling':
+        assert submit_path(model, 'text').rsplit('/', 1)[1] == model['remote_model']
+        assert 'model' not in payload and 'seed' not in payload['settings'] and 'steps' not in payload['settings']
+        assert payload.get('prompt') == 'a film scene' or payload['contents'][0] == {'type':'prompt','text':'a film scene'}
+        return
     assert payload['model']==model['remote_model']
     assert not {'seed','steps','width','height','denoise'} & payload.keys()
     if model['type']=='image':
@@ -112,6 +118,8 @@ class Pool:
             existing=job in self.rows
             if not existing:self.rows[job]={'block_id':job,'body':body.obj}
             return SimpleNamespace(fetchone=AsyncMock(return_value=None if existing else {'block_id':job}))
+        if sql.startswith('SELECT body FROM entities WHERE block_id='):
+            return SimpleNamespace(fetchone=AsyncMock(return_value=self.rows.get(args[0])))
         active=[r for r in self.rows.values() if r['body']['status'] in ('running','queued','submitting')]
         return SimpleNamespace(fetchone=AsyncMock(return_value=active[0] if active else None),fetchall=AsyncMock(return_value=active))
 
@@ -177,11 +185,110 @@ def test_video_tolerates_empty_status_and_read_failures_without_resubmission(tmp
     assert pool.rows['a']['body']['remote_task_id']=='mvt-1'
 
 
+def test_video_resigns_private_references_for_one_hour_after_waiting_for_slot(tmp_path):
+    from backend import cloud_storage as storage
+    from test_cloud_storage import profile
+
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    private_profile = {**profile(), 'access_mode': 'private'}
+    storage.save(config, {'profiles': {'qiniu': private_profile}})
+    params = {'prompt': 'film', 'first_frame': '/api/storage/uploads/' + 'a' * 32 + '/read'}
+    original = payload_for(BY_ID[VIDEO], 'image', {**params, 'first_frame': 'https://cdn.example/old.png'})
+    body = job(mode='image', owner_id='owner', params=params)
+    manager = InferenceManager(config, Pool({'a': {'body': body}}))
+    asset = {'body': {'status': 'completed', 'access_mode': 'private', 'provider': 'qiniu', 'key': 'frame.png'}}
+    signed_url = 'https://cdn.example/frame.png?e=3600&token=fake'
+
+    async def run():
+        manager.slots = asyncio.Semaphore(0)
+        request = AsyncMock(side_effect=[{'task': {'id': 'video-1'}}, {'task': {'status': 'failed'}}])
+        with patch.object(storage, 'owned', AsyncMock(return_value=asset)), \
+             patch.object(storage, 'sign_read', return_value=signed_url) as sign, \
+             patch('backend.inference.api', request):
+            task = asyncio.create_task(manager.run('a', body, original))
+            await asyncio.sleep(0)
+            sign.assert_not_called()
+            request.assert_not_awaited()
+            manager.slots.release()
+            await task
+
+        sign.assert_called_once_with(private_profile, 'frame.png', expires_in=3600)
+        sent_payload = request.await_args_list[0].args[2]
+        assert sent_payload['content'][1]['image_url']['url'] == signed_url
+        assert body['params'] == params
+
+    asyncio.run(run())
+
+
 def test_submission_timeout_is_never_retried(tmp_path):
     config={'data_dir':tmp_path};save_key(config,KEY);body=job();pool=Pool({'a':{'body':body}});manager=InferenceManager(config,pool)
     with patch('backend.inference.api',AsyncMock(side_effect=ProviderError('submission unconfirmed'))) as request:
         asyncio.run(manager.run('a',body,{'content':[]}))
     assert request.await_count==1 and pool.rows['a']['body']['status']=='failed'
+
+
+def test_kling_native_payloads_preserve_mode_and_region():
+    reference = 'https://cdn.example.com/first.png'
+    last = 'https://cdn.example.com/last.png'
+    video = 'https://cdn.example.com/video.mp4'
+    model = BY_ID['si:kling-4.0-cn']
+    frames = payload_for(model, 'image', {'prompt':'A scene', 'first_frame':reference, 'last_frame':last,
+                                         'duration':20, 'resolution':'4k', 'kling_hdr':True})
+    assert submit_path(model, 'image') == '/image-to-video/kling-4.0-cn'
+    assert frames['contents'][1:] == [
+        {'type':'first_frame', 'id':'first_frame_1', 'url':reference},
+        {'type':'last_frame', 'id':'last_frame_1', 'url':last}]
+    assert frames['settings'] == {'resolution':'4k','duration':20,'dynamic_range':'hdr'}
+    with pytest.raises(ValueError, match='仅支持首帧'):
+        payload_for(BY_ID['si:kling-3.0-turbo'], 'image', {'prompt':'A scene', 'first_frame':reference, 'last_frame':last})
+    with pytest.raises(ValueError, match='需要 1080p'):
+        payload_for(BY_ID['si:kling-2.5-turbo-cn'], 'image', {'prompt':'A scene', 'first_frame':reference, 'last_frame':last})
+    edit = payload_for(model, 'edit', {'prompt':'Use @video_1', 'video_urls':video, 'image_urls':reference})
+    assert submit_path(model, 'edit') == '/omni-video/kling-4.0-cn'
+    assert edit['contents'][-1] == {'type':'base_video', 'id':'video_1', 'url':video}
+    assert 'duration' not in edit['settings'] and 'aspect_ratio' not in edit['settings']
+    omni = BY_ID['si:kling-3.0-omni']
+    with pytest.raises(ValueError, match='无声'):
+        payload_for(omni, 'reference', {'prompt':'A scene', 'video_urls':video, 'generate_audio':True})
+    ref = payload_for(omni, 'reference', {'prompt':'Use @video_1', 'video_urls':video})
+    assert submit_path(omni, 'reference') == '/omni-video/kling-3.0-omni'
+    assert ref['contents'][-1] == {'type':'feature_video', 'id':'video_1', 'url':video}
+    still = payload_for(BY_ID['si:kling-image-4.0-cn'], 'series', {
+        'prompt':'Use @image_1', 'image_urls':reference, 'size':'4k', 'ratio':'3:4', 'max_images':4})
+    assert still['settings'] == {'result_type':'series','series_amount':4,'resolution':'4k','aspect_ratio':'3:4'}
+
+
+@pytest.mark.parametrize('model_id,endpoint,extension', [
+    ('si:kling-4.0-cn','/text-to-video/kling-4.0-cn','mp4'),
+    ('si:kling-image-4.0','/image-generation/kling-image-4.0','png'),
+])
+@pytest.mark.parametrize('resumed', [False, True])
+def test_kling_native_tasks_finish_and_resume_without_a_duplicate_submission(tmp_path, model_id, endpoint, extension, resumed):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    job_id = '1'*32
+    body = job(model_id, mode='text', params={'prompt':'A scene'})
+    task_id = '723456789'
+    if resumed:
+        body['remote_task_id'] = task_id
+    pool = Pool({job_id: {'block_id': job_id, 'body': body}})
+    manager = InferenceManager(config, pool)
+    responses = [{'code':0, 'data':{'id':task_id, 'status':'submitted'}}] if not resumed else []
+    responses.append({'code':0, 'data':[{'id':task_id,'status':'succeeded','outputs':[
+        {'type':body['type'],'url':'https://cdn.example.com/output.'+extension}]}]})
+    mock = AsyncMock(side_effect=responses)
+
+    async def download_result(url, destination):
+        destination.write_bytes(b'fixture')
+
+    with patch('backend.inference.api', mock), patch('backend.inference.download', side_effect=download_result):
+        asyncio.run(manager.run(job_id, dict(body), None if resumed else payload_for(BY_ID[model_id],'text',body['params'])))
+    assert body['status'] == 'completed' and body['remote_task_id'] == task_id
+    assert (tmp_path/'generated'/(job_id+'-0.'+extension)).read_bytes() == b'fixture'
+    assert [call.args[1] for call in mock.await_args_list] == ([] if resumed else [endpoint]) + ['/tasks?task_ids='+task_id]
+    if not resumed:
+        assert mock.await_args_list[0].args[2]['options'] == {'external_task_id':job_id}
 
 
 def test_start_resumes_only_known_remote_ids(tmp_path):
@@ -190,6 +297,34 @@ def test_start_resumes_only_known_remote_ids(tmp_path):
     asyncio.run(manager.start())
     assert manager.launch.call_count==1 and manager.launch.call_args.args[0]=='a'
     assert pool.rows['b']['body']['status']=='failed'
+
+
+@pytest.mark.parametrize('previous_worker_healthy', [True, False])
+def test_online_release_hands_off_active_tasks(tmp_path, previous_worker_healthy):
+    prior = {'block_id': 'prior', 'body': job(owner_id='owner', remote_task_id='accepted-prior')}
+    current = {'block_id': 'current', 'body': job(owner_id='owner', remote_task_id='accepted-current', generation_worker='new')}
+    unconfirmed = {'block_id': 'unconfirmed', 'body': job(owner_id='owner')}
+    manager = InferenceManager({'data_dir': tmp_path, 'cloud_owner': 'owner',
+                                'generation_handoff_port': 8713, 'generation_worker': 'new'},
+                               Pool({row['block_id']: row for row in (prior, current, unconfirmed)}))
+    manager.run = AsyncMock()
+
+    async def wait_for_previous_worker(_):
+        if previous_worker_healthy:
+            prior['body']['status'] = 'completed'
+            unconfirmed['body']['status'] = 'completed'
+
+    async def run():
+        response = {'return_value': SimpleNamespace(code=200)} if previous_worker_healthy else {'side_effect': OSError}
+        with patch('backend.inference.AsyncHTTPClient', return_value=SimpleNamespace(fetch=AsyncMock(**response))), \
+             patch('backend.inference.asyncio.sleep', side_effect=wait_for_previous_worker):
+            await manager.start()
+            await asyncio.gather(*manager.tasks.values())
+
+    asyncio.run(run())
+    assert {call.args[0] for call in manager.run.await_args_list} == (
+        {'current'} if previous_worker_healthy else {'current', 'prior'})
+    assert unconfirmed['body']['status'] == ('completed' if previous_worker_healthy else 'failed')
 
 
 def test_submit_is_idempotent_and_does_not_persist_arbitrary_secret_fields(tmp_path):
@@ -559,3 +694,53 @@ def test_stage_timeline_deduplicates_progress_and_preserves_first_result_timesta
     asyncio.run(check())
     events=pool.rows['a']['body']['generation_timeline']
     assert [(e['stage'],e['at']) for e in events]==[('submitted',1000),('source_received',2000),('reading_output',3000),('verifying_output',4000)]
+
+
+@pytest.mark.parametrize('remote,studiosize,extra_mode,limit', [
+    ('dola-seedream-5-5-261028', '1.5K', 'edit', 10),
+    ('dola-seedream-5-5-261028-ep', '1.5K', 'edit', 10),
+    ('dola-seedream-5-0-flash-260915', '1.5K', 'edit', 10),
+    ('dola-seedream-5-0-flash-260915-ep', '1.5K', 'edit', 10),
+    ('seedream-5-0-260128', '3K', 'series', 14),
+])
+def test_new_seedream_model_parameters(remote, studiosize, extra_mode, limit):
+    model = BY_ID['si:' + remote]
+    assert model['ref_limit'] == limit
+    assert model['name'] == remote
+    source = 'https://cdn.example/reference.png'
+    params = {'prompt': '一张蓝色海报', 'size': studiosize, 'output_format': 'png'}
+    payload = payload_for(model, 'text', params)
+    assert payload['model'] == remote and payload['size'] == studiosize
+    assert payload['output_format'] == 'png'
+    assert 'image' not in payload and 'optimize_prompt_options' not in payload
+    payload = payload_for(model, extra_mode, {**params, 'image_urls': source})
+    assert payload['image'] == [source]
+    assert ('sequential_image_generation' in payload) == (extra_mode == 'series')
+    with pytest.raises(ValueError):
+        payload_for(model, 'text', {**params, 'optimize_mode': 'fast'})
+
+
+def test_deleted_storage_profile_fails_video_transfer_without_retry(tmp_path):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    url = 'https://provider.example/video.mp4'
+    body = job(output_storage='cloud', storage_profile_id='deleted',
+               storage_profile_fingerprint='original', remote_task_id='already-billed',
+               owner_id='owner', project_id='c'*32)
+    pool = Pool({'a': {'body': body}})
+    manager = InferenceManager(config, pool)
+    response = {'task': {'status': 'completed', 'outputs': [url]}}
+    with patch('backend.inference.api', AsyncMock(return_value=response)) as request, \
+         patch('backend.inference.download_memory', AsyncMock()) as download, \
+         patch('backend.inference.asyncio.sleep', AsyncMock(side_effect=AssertionError('unexpected retry'))) as sleep:
+        asyncio.run(manager.run('a', body, None))
+
+    result = pool.rows['a']['body']
+    assert result['status'] == 'failed'
+    assert result['remote_status'] == 'completed'
+    assert result['progress'] == {'phase': 'failed'}
+    assert '云存储配置已更改或删除' in result['error']
+    assert result['source_outputs'] == [url]
+    request.assert_awaited_once()
+    download.assert_not_awaited()
+    sleep.assert_not_awaited()

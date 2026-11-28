@@ -41,6 +41,14 @@ class StorageError(Exception):
     pass
 
 
+class StorageProfileChanged(StorageError):
+    """The storage profile pinned to a generation no longer matches."""
+
+
+class ObjectMissing(StorageError):
+    pass
+
+
 def load(config):
     path=config['data_dir']/'.cloud-storage.json'
     return json.loads(path.read_text()) if path.exists() else {'active_provider':None,'profiles':{}}
@@ -139,14 +147,14 @@ def private_read(profile):
     return profile.get('access_mode', 'public-read') == 'private'
 
 
-def sign_read(profile, key):
+def sign_read(profile, key, *, expires_in=TTL):
     if not private_read(profile):return access_domain(profile)+'/'+quote(key,safe='/')
     try:
         if profile['provider']=='qiniu':
             import qiniu
-            return qiniu.Auth(profile['access_key_id'],profile['access_key_secret']).private_download_url(access_domain(profile)+'/'+quote(key,safe='/'),expires=TTL)
-        if profile['provider']=='aliyun':return aliyun(profile).sign_url('GET',key,TTL,slash_safe=True)
-        return tencent(profile).get_presigned_url(Bucket=profile['bucket_name'],Key=key,Method='GET',Expired=TTL)
+            return qiniu.Auth(profile['access_key_id'],profile['access_key_secret']).private_download_url(access_domain(profile)+'/'+quote(key,safe='/'),expires=expires_in)
+        if profile['provider']=='aliyun':return aliyun(profile).sign_url('GET',key,expires_in,slash_safe=True)
+        return tencent(profile).get_presigned_url(Bucket=profile['bucket_name'],Key=key,Method='GET',Expired=expires_in)
     except Exception:
         raise StorageError('生成读取凭证失败，请检查云存储配置') from None
 
@@ -155,16 +163,42 @@ def object_url(upload_id, body):
     return '/api/storage/uploads/'+upload_id+'/read' if body.get('access_mode')=='private' else body['url']
 
 
-async def resolve_url(handler, url):
+def config_for_owner(config, owner):
+    current = config.get('cloud_owner')
+    if not current or not owner or owner == current:
+        return config
+    if not re.fullmatch(r'[0-9a-f]{32}', owner):
+        raise StorageError('云存储配置所属账号不正确')
+    return {**config, 'cloud_owner': owner, 'data_dir': config['data_dir'].parent / owner}
+
+
+def generation_storage(handler, bindings):
+    config = handler.settings['config']
+    profile_id = bindings.get('storage_profile_id') if bindings else None
+    if profile_id:
+        config = handler.application.settings['config']
+    storage = load(config)
+    selected = profile_id or active_id(storage)
+    return config, selected, storage['profiles'].get(selected), bool(profile_id)
+
+
+def upload_profile(config, body):
+    config = config_for_owner(config, body.get('storage_owner'))
+    return load(config)['profiles'].get(body.get('profile_id', body['provider']))
+
+
+async def resolve_url(handler, url, *, expires_in=TTL):
     url=url.removeprefix('/hotpoor/director')
     match=re.fullmatch(r'/api/storage/uploads/([0-9a-f]{32})/read',url)
     if not match:return url
     row=await owned(handler.projects,match[1],handler.owner,'cloud_upload')
     body=row['body']
     if body.get('status')!='completed':raise tornado.web.HTTPError(400,reason='素材未完成上传')
-    profile=load(handler.settings['config'])['profiles'].get(body.get('profile_id',body['provider']))
+    if body.get('access_mode', 'public-read') != 'private':
+        return body['url']
+    profile = upload_profile(handler.settings['config'], body)
     if not profile:raise tornado.web.HTTPError(409,reason='素材的云存储配置已删除')
-    return await asyncio.to_thread(sign_read,profile,body['key'])
+    return await asyncio.to_thread(sign_read,profile,body['key'],expires_in=expires_in)
 
 
 class CloudReadHandler(PrivateHandler):
@@ -245,7 +279,12 @@ def verify_object(profile,key,size,mime):
             result=tencent(profile).head_object(Bucket=profile['bucket_name'],Key=key)
             actual_size,actual_mime=int(result['Content-Length']),result['Content-Type']
         if actual_size!=size or actual_mime.split(';')[0]!=mime:raise ValueError()
-    except Exception:
+    except Exception as error:
+        if profile['provider'] == 'tencent':
+            from qcloud_cos.cos_exception import CosServiceError
+
+            if isinstance(error, CosServiceError) and error.get_status_code() == 404:
+                raise ObjectMissing('COS 对象不存在，请重新上传') from None
         raise StorageError('未能确认文件上传完成，或大小/类型不一致；请检查对象读取权限后重试') from None
 
 
@@ -372,9 +411,16 @@ class StorageTestHandler(PrivateHandler):
 
 class UploadGrantHandler(PrivateHandler):
     async def post(self):
-        data=self.data();value=load(self.settings['config'])
-        profile_id=active_id(value);profile=value['profiles'].get(profile_id)
-        if not profile:raise tornado.web.HTTPError(400,reason='请先在云存储设置中保存并启用一套配置')
+        from backend.canvas_resources import load as load_canvas_resources
+
+        data = self.data()
+        bindings = {}
+        if self.settings['config'].get('cloud_mode') and self.collaboration_role in ('owner', 'admin', 'editor'):
+            bindings = load_canvas_resources(self.application.settings['config'], self.collaboration_project)
+        config, profile_id, profile, shared = generation_storage(self, bindings)
+        if not profile:
+            message = '画布绑定的云存储已删除，请联系所有者重新配置' if shared else '请先在云存储设置中保存并启用一套配置'
+            raise tornado.web.HTTPError(400, reason=message)
         if self.settings['config'].get('cloud_mode') and not access_domain(profile).startswith('https://'):
             raise tornado.web.HTTPError(400, reason='服务器版云存储访问域名必须使用 HTTPS')
         mime,size,name=data.get('mime'),data.get('size'),data.get('name')
@@ -390,12 +436,24 @@ class UploadGrantHandler(PrivateHandler):
         async with self.projects.connection() as conn:
             existing=await (await conn.execute('SELECT body FROM entities WHERE block_id=%s',(upload_id,), block_id=upload_id)).fetchone()
         if existing and existing['body'].get('status')=='completed':
-            self.finish({'reused':True,'asset':upload_result(upload_id,existing['body'])});return
+            try:
+                if profile['provider'] == 'tencent':
+                    await asyncio.to_thread(verify_object, profile, key, size, mime)
+            except ObjectMissing:
+                # Keep the original record and key so existing references recover after upload.
+                pass
+            except StorageError as error:
+                raise tornado.web.HTTPError(502, reason=str(error)) from None
+            else:
+                self.finish({'reused': True, 'asset': upload_result(upload_id, existing['body'])})
+                return
         try:grant=await asyncio.to_thread(sign_upload,profile,key,mime,size)
         except Exception:raise tornado.web.HTTPError(502,reason='生成直传凭证失败，请检查存储配置') from None
         url=access_domain(profile)+'/'+quote(key,safe='/')
         body=dict(kind='cloud_upload',owner_id=self.owner,profile_id=profile_id,provider=profile['provider'],profile_fingerprint=fingerprint(profile),
                   access_mode=profile.get('access_mode','public-read'),key=key,url=url,mime=mime,size=size,name=name,md5=digest,project_id=project_id,status='pending',expires_at=int(time.time())+TTL)
+        if config.get('cloud_owner'):
+            body['storage_owner'] = config['cloud_owner']
         async with self.projects.connection() as conn:
             await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT (block_id) DO NOTHING',(upload_id,Jsonb(body)), block_id=upload_id)
         # Only short-lived, single-object credentials cross into the renderer.
@@ -409,9 +467,9 @@ def upload_result(upload_id,body):
 class UploadConfirmHandler(PrivateHandler):
     async def post(self,upload_id):
         row=await owned(self.projects,upload_id,self.owner,'cloud_upload');body=row['body']
-        if body['status']=='completed':
+        if body['status']=='completed' and body['provider'] != 'tencent':
             self.finish(upload_result(upload_id,body));return
-        profile=load(self.settings['config'])['profiles'].get(body.get('profile_id',body['provider']))
+        profile = upload_profile(self.settings['config'], body)
         if not profile or fingerprint(profile)!=body['profile_fingerprint']:
             raise tornado.web.HTTPError(409,reason='本次上传所用配置已更改或删除，请恢复原配置后重试确认')
         # Confirmation is still allowed after a grant expires: large uploads may finish later.
@@ -449,6 +507,14 @@ async def read_cloud_image(body):
         raise StorageError('无法读取云存储原图，请检查文件是否存在、域名访问权限和网络后重试') from None
 
 
+class CloudVideoPosterHandler(PrivateHandler):
+    async def get(self, upload_id):
+        from backend.video_posters import read_poster_record, serve_upload_poster
+
+        row = await read_poster_record(self.projects, upload_id, self.owner, 'cloud_upload')
+        await serve_upload_poster(self, row)
+
+
 class CloudImageHandler(PrivateHandler):
     async def get(self,upload_id):
         row=await owned(self.projects,upload_id,self.owner,'cloud_upload');body=row['body']
@@ -468,10 +534,11 @@ class CloudImageHandler(PrivateHandler):
 async def store_generated(config, pool, job, raw, mime, name, phase):
     """Persist generated media to the job's original profile, on desktop and online."""
     profile_id = job['storage_profile_id']
-    profile = load(config)['profiles'].get(profile_id)
+    storage_owner = job.get('storage_owner')
+    profile = load(config_for_owner(config, storage_owner))['profiles'].get(profile_id)
     if not profile or fingerprint(profile) != job['storage_profile_fingerprint']:
-        raise StorageError('生成结果所用云存储配置已更改或删除，请恢复原配置后重试')
-    owner = job.get('credential_owner', job['owner_id'])
+        raise StorageProfileChanged('生成结果所用云存储配置已更改或删除，请恢复原配置后重试')
+    owner = job['owner_id'] if storage_owner else job.get('credential_owner', job['owner_id'])
     project_id = job['project_id']
     digest = hashlib.md5(raw).hexdigest()
     key = object_key(profile, owner, digest, mime, project_id)
@@ -480,6 +547,8 @@ async def store_generated(config, pool, job, raw, mime, name, phase):
     body = dict(kind='cloud_upload', owner_id=owner, profile_id=profile_id, provider=profile['provider'],
                 profile_fingerprint=fingerprint(profile), access_mode=profile.get('access_mode','public-read'),key=key, url=url, mime=mime, size=len(raw),
                 name=name, md5=digest, project_id=project_id, status='pending', expires_at=int(time.time())+TTL)
+    if storage_owner:
+        body['storage_owner'] = storage_owner
 
     async def transport(path, data):
         if path == '/api/storage/uploads':
@@ -513,13 +582,14 @@ async def fetch_generated_video(config, pool, job, url, name, phase):
     """Qiniu videos must use remote fetch; never fall back to backend transfer."""
     profile_id = job.get('storage_profile_id')
     if not profile_id: return None
-    profile = load(config)['profiles'].get(profile_id)
+    storage_owner = job.get('storage_owner')
+    profile = load(config_for_owner(config, storage_owner))['profiles'].get(profile_id)
     if not profile or fingerprint(profile) != job['storage_profile_fingerprint']:
-        raise StorageError('生成结果所用云存储配置已更改或删除，请恢复原配置后重试')
+        raise StorageProfileChanged('生成结果所用云存储配置已更改或删除，请恢复原配置后重试')
     if profile['provider'] != 'qiniu': return None
     from backend.inference import public_url
     public_url(url)
-    owner = job.get('credential_owner', job['owner_id'])
+    owner = job['owner_id'] if storage_owner else job.get('credential_owner', job['owner_id'])
     key = object_key(profile, owner, name, 'video/mp4', job['project_id'])
     await phase('fetching_output')
     def fetch():
@@ -553,6 +623,8 @@ async def fetch_generated_video(config, pool, job, url, name, phase):
     body = dict(kind='cloud_upload', owner_id=owner, project_id=job['project_id'], profile_id=profile_id,
                 access_mode=profile.get('access_mode','public-read'),provider='qiniu', profile_fingerprint=fingerprint(profile), key=key, url=public,
                 name=name, mime='video/mp4', size=size, status='completed', transfer='remote_fetch')
+    if storage_owner:
+        body['storage_owner'] = storage_owner
     async with pool.connection() as conn:
         await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT (block_id) DO NOTHING',
                            (upload_id, Jsonb(body)), block_id=upload_id)

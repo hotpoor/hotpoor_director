@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, AsyncMock, patch
 from urllib.parse import urlsplit,parse_qs,unquote
@@ -103,8 +104,10 @@ def test_existing_profile_paths_remain_compatible():
     assert s.object_key(p,'owner','id','image/png')=='director/references/owner/id.png'
 
 
-def test_md5_grant_reuses_completed_project_upload(tmp_path):
+@pytest.mark.parametrize('provider', ['qiniu', 'tencent'])
+def test_md5_grant_reuses_completed_project_upload(tmp_path, provider):
     from contextlib import asynccontextmanager
+    from qcloud_cos.cos_exception import CosServiceError
     class Pool:
         def __init__(self):self.rows={}
         @asynccontextmanager
@@ -112,10 +115,13 @@ def test_md5_grant_reuses_completed_project_upload(tmp_path):
         async def execute(self,sql,args, **routing):
             if sql.startswith('INSERT'):self.rows.setdefault(args[0],{'body':args[1].obj})
             return SimpleNamespace(fetchone=AsyncMock(return_value=self.rows.get(args[0])))
-    pool=Pool();p=profile();s.save({'data_dir':tmp_path},{'active_provider':'qiniu','profiles':{'qiniu':p}})
+    pool=Pool();p=s.normalize({**profile(provider),'access_mode':'private'})
+    s.save({'data_dir':tmp_path},{'active_provider':provider,'profiles':{provider:p}})
     data=dict(name='one.png',mime='image/png',size=4,md5='098f6bcd4621d373cade4e832627b4f6',project_id='a'*32)
     h=SimpleNamespace(settings={'config':{'data_dir':tmp_path}},owner='owner',projects=pool,data=lambda:data,finish=Mock())
-    with patch.object(s,'owned',AsyncMock()) as own,patch.object(s,'sign_upload',return_value={'method':'POST'}) as sign:
+    cos = Mock()
+    cos.head_object.return_value = {'Content-Length': '4', 'Content-Type': 'image/png'}
+    with patch.object(s,'owned',AsyncMock()) as own,patch.object(s,'sign_upload',return_value={'method':'PUT'}) as sign,patch.object(s,'tencent',return_value=cos):
         asyncio.run(s.UploadGrantHandler.post(h))
         own.assert_awaited_once_with(pool,'a'*32,'owner','project')
         upload_id=h.finish.call_args.args[0]['upload_id'];body=pool.rows[upload_id]['body']
@@ -126,6 +132,33 @@ def test_md5_grant_reuses_completed_project_upload(tmp_path):
         assert h.finish.call_args.args[0]['reused'] is True
         assert h.finish.call_args.args[0]['asset']['id']==upload_id
         assert sign.call_count==1 and len(pool.rows)==1
+        if provider != 'tencent':
+            cos.head_object.assert_not_called()
+            return
+
+        cos.head_object.assert_called_once_with(Bucket=p['bucket_name'], Key=body['key'])
+        cos.head_object.side_effect = CosServiceError('HEAD', '<Error><Code>AccessDenied</Code></Error>', 403)
+        with pytest.raises(HTTPError) as denied:
+            asyncio.run(s.UploadGrantHandler.post(h))
+        assert denied.value.status_code == 502 and sign.call_count == 1
+
+        cos.head_object.side_effect = CosServiceError('HEAD', '<Error><Code>NoSuchResource</Code></Error>', 404)
+        asyncio.run(s.UploadGrantHandler.post(h))
+        assert h.finish.call_args.args[0]['upload_id'] == upload_id
+        assert sign.call_args.args[1] == body['key']
+        assert sign.call_count == 2 and len(pool.rows) == 1
+        own.return_value = pool.rows[upload_id]
+        with pytest.raises(HTTPError) as missing:
+            asyncio.run(s.UploadConfirmHandler.post(h, upload_id))
+        assert missing.value.status_code == 502
+
+        cos.head_object.side_effect = None
+        asyncio.run(s.UploadConfirmHandler.post(h, upload_id))
+        assert h.finish.call_args.args[0]['url'] == f'/api/storage/uploads/{upload_id}/read'
+        cos.get_presigned_url.return_value = 'https://cdn.example.com/signed'
+        h.redirect = Mock()
+        asyncio.run(s.CloudReadHandler.get(SimpleNamespace(**vars(h), set_header=Mock()), upload_id))
+        h.redirect.assert_called_once_with('https://cdn.example.com/signed')
 
 
 def test_project_directory_is_between_prefix_and_md5():
@@ -416,10 +449,19 @@ def test_copy_rejects_missing_source_and_limit_without_writing(tmp_path):
 
 
 @pytest.mark.parametrize('provider',s.PROVIDERS)
-def test_private_read_real_sdk_signatures(provider):
+@pytest.mark.parametrize('expires_in', [None, 3600])
+def test_private_read_real_sdk_signatures(provider, expires_in):
     p=s.normalize({**profile(provider),'access_mode':'private'})
-    url=s.sign_read(p,'images/参考.png')
+    start = int(time.time())
+    options = {} if expires_in is None else {'expires_in': expires_in}
+    url=s.sign_read(p,'images/参考.png', **options)
     query=parse_qs(urlsplit(url).query)
+    duration = 600 if expires_in is None else expires_in
+    if provider == 'aliyun':
+        assert int(query['x-oss-expires'][0]) == duration
+    else:
+        deadline = query['e'][0] if provider == 'qiniu' else query['q-sign-time'][0].split(';')[1]
+        assert start + duration <= int(deadline) <= int(time.time()) + duration
     assert ('token' if provider=='qiniu' else 'x-oss-signature' if provider=='aliyun' else 'q-signature') in query
     assert p['access_key_secret'] not in url
     assert s.object_url('a'*32,{'access_mode':'private'})=='/api/storage/uploads/'+'a'*32+'/read'
@@ -454,7 +496,15 @@ def test_private_read_resolves_only_owned_completed_object(tmp_path):
     with patch.object(s,'owned',AsyncMock(side_effect=HTTPError(404))),patch.object(s,'sign_read') as sign:
         with pytest.raises(HTTPError):asyncio.run(s.resolve_url(h,url))
         sign.assert_not_called()
-    body=dict(status='completed',provider='qiniu',key='images/file.png')
+    body=dict(status='completed',access_mode='private',provider='qiniu',key='images/file.png')
     with patch.object(s,'owned',AsyncMock(return_value={'body':body})),patch.object(s,'sign_read',return_value='https://signed.example.com') as sign:
         assert asyncio.run(s.resolve_url(h,url))=='https://signed.example.com'
-        sign.assert_called_once_with(p,'images/file.png')
+        sign.assert_called_once_with(p,'images/file.png',expires_in=600)
+
+
+def test_public_read_route_uses_stored_url_without_storage_profile():
+    handler = SimpleNamespace(projects=Mock(), owner='owner')
+    url = 'https://cdn.example.com/video.mp4'
+    route = '/api/storage/uploads/' + 'a' * 32 + '/read'
+    with patch.object(s, 'owned', AsyncMock(return_value={'body': {'status': 'completed', 'url': url}})):
+        assert asyncio.run(s.resolve_url(handler, route)) == url

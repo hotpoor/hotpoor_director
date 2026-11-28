@@ -10,7 +10,7 @@ VERSION = 1
 ID = re.compile(r'^[0-9a-f]{32}$')
 KINDS = {'project', 'asset', 'cloud_upload', 'generation', 'chat', 'chat_pack'}
 PRIVATE = {'credential_owner', 'created_by', 'imported', 'owner_id', 'filename', 'comfy_url', 'prompt_id', 'provider_task_id', 'key_id',
-           'remote_task_id', 'profile_id', 'profile_fingerprint', 'key', 'expires_at', 'cloud_versions', 'revision'}
+           'remote_task_id', 'profile_id', 'profile_fingerprint', 'storage_owner', 'canvas_credentials', 'generation_worker', 'key', 'expires_at', 'cloud_versions', 'revision', 'archived'}
 IDENTITIES = {'id', 'block_id', 'project_id', 'card_id', 'clip_id', 'asset_id', 'chat_id', 'job_id',
               'pack_id', 'prev_block_id', 'next_block_id', 'first_pack_id', 'last_pack_id',
               'head_id', 'tail_id', 'prev_id', 'next_id', 'head_block_id', 'tail_block_id', 'source', 'target', 'selected', 'request_id'}

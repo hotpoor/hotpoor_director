@@ -122,7 +122,7 @@ class PrivateHandler(BaseHandler):
         settings = super().settings
         actor_id = self.request.headers.get('X-Director-Actor', '')
         actor = settings.get('collaboration_actors', {}).get(actor_id)
-        if actor and (self.request.method == 'POST' or self.request.path == '/api/models'):
+        if actor and (self.request.method == 'POST' or self.request.path.endswith('/models')):
             return {**settings, 'config': actor['config'], 'inference_manager': actor['manager']}
         return settings
 
@@ -141,6 +141,7 @@ class PrivateHandler(BaseHandler):
         actor = self.application.settings.get('collaboration_actors', {}).get(self.request.headers.get('X-Director-Actor', ''))
         if actor: self.user = actor['user']
         self.collaboration_project = self.request.headers.get('X-Director-Project')
+        self.collaboration_role = self.request.headers.get('X-Director-Project-Role') if self.settings.get('cloud_user') else None
         from backend.entities import actor_context
         self._actor_token = actor_context.set({'user_id': self.user['user_id'], 'login': self.user['login']})
         self.projects = self.jobs = self.settings['entities']
@@ -354,6 +355,7 @@ class AssetHandler(PrivateHandler):
 
 
 def workspace_routes():
+    from backend.canvas_resources import CanvasResourcesHandler
     from backend.wechat import WechatConversationsHandler, WechatConversationHandler, WechatPreviewHandler, WechatExportHandler
     from backend.dialogue_files import DialogueUploadHandler, DialogueFileHandler
     from backend.dialogue import (DialogueModelsHandler, DialoguesHandler, DialogueHandler,
@@ -364,7 +366,7 @@ def workspace_routes():
     from backend.comments import CreateChatHandler, ChatHandler, ChatMessagesHandler, ChatMaterialsHandler
     from backend.comfy_settings import ComfySettingsHandler, ComfyTestHandler
     from backend.inference import InferenceSettingsHandler, InferenceTestHandler, InferenceCostHandler, InferenceCostImportHandler
-    from backend.cloud_storage import StorageSettingsHandler, StorageTestHandler, UploadGrantHandler, UploadConfirmHandler, CloudImageHandler, CloudReadHandler
+    from backend.cloud_storage import StorageSettingsHandler, StorageTestHandler, UploadGrantHandler, UploadConfirmHandler, CloudImageHandler, CloudVideoPosterHandler, CloudReadHandler
     from backend.generation import ModelsHandler, GenerateHandler, HistoryHandler, OutputHandler, CancelGenerationHandler, QueueOrderHandler
     from backend.speech import SpeechSettingsHandler, SpeechJobsHandler, SpeechCancelHandler
     return [
@@ -390,6 +392,7 @@ def workspace_routes():
         (r'/api/settings/storage/test', StorageTestHandler),
         (r'/api/storage/uploads', UploadGrantHandler),
         (r'/api/storage/uploads/([0-9a-f]{32})/read', CloudReadHandler),
+        (r'/api/storage/uploads/([0-9a-f]{32})/poster', CloudVideoPosterHandler),
         (r'/api/storage/uploads/([0-9a-f]{32})/image', CloudImageHandler),
         (r'/api/storage/uploads/([0-9a-f]{32})/confirm', UploadConfirmHandler),
         (r'/api/settings/service-inference', InferenceSettingsHandler),
@@ -397,6 +400,9 @@ def workspace_routes():
         (r'/api/settings/service-inference/management', ManagementSettingsHandler),
         (r'/api/settings/service-inference/management/test', ManagementTestHandler),
         (r'/api/service-inference/management/report', ManagementReportHandler),
+        (r'/api/projects/([0-9a-f]{32})/resources', CanvasResourcesHandler),
+        (r'/api/projects/([0-9a-f]{32})/resources/report', ManagementReportHandler),
+        (r'/api/projects/([0-9a-f]{32})/models', ModelsHandler),
         (r'/api/settings/comfyui', ComfySettingsHandler), (r'/api/settings/comfyui/test', ComfyTestHandler),
         (r'/api/projects/([0-9a-f]{32})/editing', EditingHandler),
         (r'/api/projects', ProjectsHandler), (r'/api/projects/([0-9a-f]{32})', ProjectHandler),
@@ -407,7 +413,7 @@ def workspace_routes():
         (r'/api/models', ModelsHandler), (r'/api/projects/([0-9a-f]{32})/generate', GenerateHandler),
         (r'/api/projects/([0-9a-f]{32})/history', HistoryHandler),
         (r'/api/projects/([0-9a-f]{32})/cost-import', InferenceCostImportHandler),
-        (r'/api/outputs/([0-9a-f]{32})/(\d+)', OutputHandler),
+        (r'/api/outputs/([0-9a-f]{32})/(\d+)(?:/(poster))?', OutputHandler),
     ]
 
 

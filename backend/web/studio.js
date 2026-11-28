@@ -114,9 +114,17 @@
     if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');
     await save();
     const project = await request('/api/projects/' + id);
+    let modelError;
+    if (window.directorCloud && !window.directorPublicShare) {
+      try { applyModels(await request(modelPath(project))); }
+      catch (error) {
+        applyModels({models: []});
+        modelError = error.message;
+      }
+    }
     state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = [];spending.close();$('#spending-notice').textContent='';
     $('#dashboard').hidden = true; $('#editor').hidden = false; $('#project-title').textContent = project.body.title;
-    saveLabel('已保存'); tell(''); renderCanvas(); renderQueue(); window.dispatchEvent(new Event('director-project-opened')); await pollHistory();
+    saveLabel('已保存'); tell(modelError || state.modelError || ''); renderCanvas(); renderQueue(); window.dispatchEvent(new Event('director-project-opened')); await pollHistory();
   }
   function openDialog(edit = false) {
     editing = edit; const body = edit ? state.project.body : {title:'',subtitle:'',description:'',covers:[]};
@@ -170,14 +178,22 @@
     const standard = selectedModel === 'z-image';
     const prior=card.drafts[card.mode];
     const legacyH3=selectedModel==='minimax-h3'&&prior?.model===selectedModel&&!prior.h3_sampling&&prior.steps!=null&&![6,8].includes(prior.steps);
-    const defaults = {h3_sampling:legacyH3?'legacy':'turbo',h3_sage:false,h3_sol:false,h3_upscale:1,h3_two_stage:false,h3_first_scale:.5,h3_refine_steps:3,turbo_mode:false,standard_steps:20,max_images:4,n:1,quality:'auto',background:'auto',output_format:spec?.output_formats?.[0] || 'jpeg',optimize_mode:'standard',watermark:true,size:spec?.sizes?.[0] || '1K',resolution:spec?.resolutions?.[0] || '480p',ratio:'16:9',generate_audio:true,image_urls:'',video_urls:'',audio_urls:'',first_frame:'',last_frame:'',negative_prompt:'', cfg:standard?4:1, model:card.type === 'image' ? 'z-image-turbo':'minimax-h3', prompt:'', width:spec?.default_width || (card.type === 'image' ? 1024:832), height:spec?.default_height || (card.type === 'image' ? 1024:480), steps:spec?.default_steps || (standard?40:8), seed:-1, denoise:.65, duration:spec?.default_duration || 2, refs:[]};
+    const defaults = {h3_sampling:legacyH3?'legacy':'turbo',h3_sage:false,h3_sol:false,h3_upscale:1,h3_two_stage:false,h3_first_scale:.5,h3_refine_steps:3,turbo_mode:false,standard_steps:20,max_images:4,n:1,quality:'auto',background:'auto',output_format:spec?.output_formats?.[0] || 'jpeg',optimize_mode:'standard',watermark:true,size:spec?.sizes?.[0] || '1K',resolution:spec?.default_resolution || spec?.resolutions?.[0] || '480p',ratio:spec?.default_ratio || '16:9',generate_audio:spec?.native_api!=='kling',kling_hdr:false,image_urls:'',video_urls:'',audio_urls:'',first_frame:'',last_frame:'',negative_prompt:'', cfg:standard?4:1, model:card.type === 'image' ? 'z-image-turbo':'minimax-h3', prompt:'', width:spec?.default_width || (card.type === 'image' ? 1024:832), height:spec?.default_height || (card.type === 'image' ? 1024:480), steps:spec?.default_steps || (standard?40:8), seed:-1, denoise:.65, duration:spec?.default_duration || 2, refs:[]};
     if(card.model && card.drafts[card.mode]?.model && card.drafts[card.mode].model!==card.model){
       card.drafts[card.mode].steps=defaults.steps;card.drafts[card.mode].cfg=defaults.cfg;
-      for(const k of ['width','height','duration','size','resolution','output_format','optimize_mode','quality','background','n','turbo_mode','standard_steps','h3_sampling','h3_sage','h3_sol','h3_upscale','h3_two_stage','h3_first_scale','h3_refine_steps'])card.drafts[card.mode][k]=defaults[k];
+      for(const k of ['width','height','duration','output_format','optimize_mode','quality','background','n','turbo_mode','standard_steps','h3_sampling','h3_sage','h3_sol','h3_upscale','h3_two_stage','h3_first_scale','h3_refine_steps'])card.drafts[card.mode][k]=defaults[k];
+      if(spec?.native_api==='kling')for(const key of ['resolution','ratio','generate_audio','kling_hdr'])card.drafts[card.mode][key]=defaults[key];
       if(spec?.provider==='service-inference')card.drafts[card.mode].refs=[];
       card.drafts[card.mode].refs=card.drafts[card.mode].refs.filter(r=>(spec?.ref_types||['image']).includes(refKind(card.drafts[card.mode],r))).slice(0,spec?.ref_limit || (card.type==='video'?2:1));
     }
-    return card.drafts[card.mode] = {...defaults, ...card.drafts[card.mode], ...(card.model ? {model:card.model} : {})};
+    const current = {...defaults, ...card.drafts[card.mode], ...(card.model ? {model:card.model} : {})};
+    if(spec?.sizes?.length && !spec.sizes.includes(current.size))current.size=spec.sizes[0];
+    if(spec?.resolutions?.length && !spec.resolutions.includes(current.resolution))current.resolution=defaults.resolution;
+    if(spec?.native_api==='kling'&&spec.type==='video'){
+      if(!spec.kling_last_frame)current.last_frame='';
+      if(current.resolution==='720p')current.kling_hdr=false;
+    }
+    return card.drafts[card.mode] = current;
   }
   function transform() {
     const {x,y,zoom} = state.project.body.canvas.viewport;
@@ -204,7 +220,8 @@
   const connections=()=>state.project.body.canvas.connections ||= [];
   function referenceLimit(card){return state.models.find(m=>m.id===card.model)?.ref_limit || (card.mode==='reference'?8:card.type==='video'?2:1);}
   function referenceLabel(card,i){if((card.model||'').startsWith('qwen-image-2.1'))return 'Image '+(i+1);if(card.mode==='reference'){const d=draft(card),kind=refKind(d,d.refs[i]);return `${{image:'Picture',video:'Video',audio:'Audio'}[kind]} ${d.refs.slice(0,i+1).filter(r=>refKind(d,r)===kind).length}`;}return card.type==='video'?(i?'尾帧':'首帧'):String(i+1);}
-  function acceptsReference(card,mime){const spec=state.models.find(m=>m.id===card.model);if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
+  function usesCloudFrames(model){return model.api_version==='v2'||model.video_api==='wan'||model.native_api==='kling';}
+  function acceptsReference(card,mime){const spec=state.models.find(m=>m.id===card.model);if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
   function refKind(d,id){return d.ref_info?.[id]?.mime?.split('/')[0] || 'image';}
   function rememberRef(d,asset){(d.ref_info ||= {})[asset.id]={mime:asset.mime,name:asset.name};}
   function checkRefCount(card,d,mime){const kind=mime.split('/')[0];if(!acceptsReference(card,mime))throw Error('当前模型不支持此参考类型');if(d.refs.length>=referenceLimit(card))throw Error(`最多 ${referenceLimit(card)} 项参考素材`);if(kind!=='image'&&d.refs.filter(r=>refKind(d,r)===kind).length>=3)throw Error('视频和音频各最多 3 项');}
@@ -238,11 +255,14 @@
   function cloudReferenceMentions(d,key){
     const kind=key==='video_urls'?'Video':key==='audio_urls'?'Audio':'Image';
     return String(d[key]||'').split(/\s+/).filter(Boolean).map((url,index)=>{
-      const token='@'+kind+(key==='last_frame'?2:index+1);
+      const number=key==='last_frame'?2:index+1;
+      const klingId={first_frame:'first_frame_1',last_frame:'last_frame_1',image_urls:'image_'+number,video_urls:'video_'+number};
+      const token=d.model?.startsWith('si:kling-')?'@'+klingId[key]:d.model?.startsWith('si:wan3.0-video')?({Image:'图',Video:'视频',Audio:'音频'}[kind])+number:'@'+kind+number;
       const privateObject=url.match(/^\/(?:hotpoor\/director\/)?api\/storage\/uploads\/([0-9a-f]{32})\/read$/);
       const previewURL=privateObject?'/api/storage/uploads/'+privateObject[1]+'/read':url;
       const safe=/^https?:\/\//i.test(url)||!!privateObject;
-      const preview=kind==='Image'&&safe?`<img src="${esc(previewURL)}" alt="${token} 参考图片" loading="lazy" draggable="false">`:`<span class="reference-media-kind">${kind==='Video'?'视频':kind==='Audio'?'音频':'图片'}</span>`;
+      let preview=`<span class="reference-media-kind">${kind==='Video'?'视频':kind==='Audio'?'音频':'图片'}</span>`;
+      if(kind==='Image'&&safe)preview=`<img src="${esc(previewURL)}" alt="${token} 参考图片" loading="lazy" draggable="false">`;
       return `<button type="button" class="reference-mention quiet" data-ref-mention="${token}" title="插入 ${token} · ${esc(url)}">${preview}<strong>${token}</strong></button>`;
     }).join('');
   }
@@ -319,16 +339,22 @@
     if(!acceptsReference(card,material.mime))return;
     const model=state.models.find(m=>m.id===card.model);
     if(model?.provider==='service-inference'){
+      const kind=material.mime.split('/')[0];
+      const keepEdit=card.mode==='edit'&&(model.native_api==='kling'||model.video_api==='wan'&&kind==='video');
+      const keepFrame=model.native_api==='kling'&&card.mode==='image'&&kind==='image';
+      card.mode=keepEdit||keepFrame?card.mode:model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';
+      const field=kind==='video'?'video_urls':kind==='audio'?'audio_urls':usesCloudFrames(model)&&model.type==='video'&&card.mode==='image'?'first_frame':'image_urls';
       if(material.storage==='cloud'){
-        card.mode=model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';const d=draft(card);
-        const key=material.mime.startsWith('video/')?'video_urls':material.mime.startsWith('audio/')?'audio_urls':model.api_version==='v2'&&card.mode==='image'?'first_frame':'image_urls';
-        const single=key==='first_frame',urls=(d[key]||'').split(/\s+/).filter(Boolean),limit=single?1:key==='image_urls'?(model.image_ref_limit||model.ref_limit):3;
+        const d=draft(card);
+        const single=field==='first_frame'||keepEdit&&field==='video_urls';
+        const urls=(d[field]||'').split(/\s+/).filter(Boolean);
+        const limit=single?1:field==='image_urls'?(model.image_ref_limit||model.ref_limit):field==='video_urls'?(model.video_ref_limit||3):(model.audio_ref_limit||3);
         if(!single&&urls.length>=limit){tell(`最多 ${limit} 项参考素材`);return;}
-        d[key]=single?material.url:[...new Set([...urls,material.url])].join('\n');renderCard(card);changed();tell('已使用云存储 URL 作为参考素材');return;
+        d[field]=single?material.url:[...new Set([...urls,material.url])].join('\n');renderCard(card);changed();tell('已使用云存储 URL 作为参考素材');return;
       }
-      card.mode=model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';draft(card);renderCard(card);changed();
+      draft(card);renderCard(card);changed();
       try{const response=await fetch(material.url);if(!response.ok)throw Error('无法读取上游素材');const blob=await response.blob();
-        await addCloudReferences(card,material.mime.startsWith('video/')?'video_urls':material.mime.startsWith('audio/')?'audio_urls':model.api_version==='v2'&&card.mode==='image'?'first_frame':'image_urls',[new File([blob],'upstream'+(material.mime.startsWith('video/')?'.mp4':material.mime.startsWith('audio/')?'.wav':'.png'),{type:material.mime})]);
+        await addCloudReferences(card,field,[new File([blob],'upstream'+(kind==='video'?'.mp4':kind==='audio'?'.wav':'.png'),{type:material.mime})]);
       }catch(e){tell(e.message);}return;
     }
     if(!model?.modes.some(m=>m==='image'||m==='reference')){tell('当前模型不支持图片输入');return;}
@@ -423,41 +449,74 @@
   function updateGenerationSummary(card){
     const el=document.querySelector(`[data-card="${card.id}"]`),output=el?.querySelector('.generation-size-summary');if(!output)return;
     const d=draft(card),model=state.models.find(m=>m.id===card.model);
-    const size=model?.provider==='service-inference'?(card.type==='video'?`${d.resolution} · ${d.ratio}`:d.size):`${d.width} × ${d.height} px`;
-    output.textContent=size+(card.type==='video'?` · ${d.duration} 秒`:'');
+    const kling=model?.native_api==='kling',edit=kling&&card.mode==='edit';
+    const ratio=kling&&['image','edit'].includes(card.mode)?'跟随素材':d.ratio;
+    const size=model?.provider==='service-inference'?(card.type==='video'?`${d.resolution} · ${ratio}`:d.size):`${d.width} × ${d.height} px`;
+    output.textContent=size+(card.type==='video'?(edit?' · 自动时长':` · ${d.duration} 秒`):'');
     el.querySelector('.generation-size-link').classList.toggle('size-invalid',!!checkSize(card));
   }
-  function parameterSummary(body){const p=body.params;if(body.provider==='service-inference')return body.type==='image'?`分辨率 ${p.size}`:`${p.resolution} · ${p.ratio} · ${p.duration} 秒`;return `${p.width} × ${p.height} · ${p.steps} 步${body.model==='minimax-h3-ref2va'?(p.turbo_mode?' · Turbo':' · 标准'):body.model==='minimax-h3-fast'?' · FastH3':body.model==='minimax-h3'?(p.h3_sampling==='standard'?' · 标准':' · Turbo'):''}${p.h3_two_stage?' · 潜空间双采 '+(p.h3_first_scale||.5)*100+'% / 精修 '+(p.h3_refine_steps||3)+' 步':''}${p.h3_sol?' · Sol-Attn':''}${p.h3_sage?' · Sage':''}${p.h3_upscale>1?' · RTX '+p.h3_upscale+'× → '+p.width*p.h3_upscale+' × '+p.height*p.h3_upscale:''} · seed ${p.seed}`;}
+  function parameterSummary(body){const p=body.params;if(body.provider==='service-inference')return body.type==='image'?`分辨率 ${p.size}`:`${p.resolution} · ${p.ratio} · ${p.duration===-1?'自动时长':p.duration+' 秒'}`;return `${p.width} × ${p.height} · ${p.steps} 步${body.model==='minimax-h3-ref2va'?(p.turbo_mode?' · Turbo':' · 标准'):body.model==='minimax-h3-fast'?' · FastH3':body.model==='minimax-h3'?(p.h3_sampling==='standard'?' · 标准':' · Turbo'):''}${p.h3_two_stage?' · 潜空间双采 '+(p.h3_first_scale||.5)*100+'% / 精修 '+(p.h3_refine_steps||3)+' 步':''}${p.h3_sol?' · Sol-Attn':''}${p.h3_sage?' · Sage':''}${p.h3_upscale>1?' · RTX '+p.h3_upscale+'× → '+p.width*p.h3_upscale+' × '+p.height*p.h3_upscale:''} · seed ${p.seed}`;}
   function cloudFields(card,model,d){
-    const select=(key,label,values)=>`<label>${label}<select data-field="${key}">${values.map(v=>`<option value="${v}" ${d[key]===v?'selected':''}>${v}</option>`).join('')}</select></label>`;
-    const refs=(key,label,rows=2)=>`<div class="cloud-ref-zone" data-cloud-field="${key}"><label>${label}<textarea data-field="${key}" rows="${rows}" placeholder="https://…">${esc(d[key]||'')}</textarea></label><button class="quiet" data-cloud-upload="${key}">＋ 选择文件直传 · 拖入 / 粘贴</button>${cloudRetries.get(card.id+':'+key)?.model===card.model&&cloudRetries.get(card.id+':'+key)?.mode===card.mode?`<button class="quiet" data-cloud-retry="${key}">重试上次直传 / 确认</button>`:''}<input hidden class="cloud-upload" data-cloud-field="${key}" type="file" accept="${key==='video_urls'?(model.remote_model==='minimax-h3'?'video/mp4,video/quicktime':'video/mp4,video/webm'):key==='audio_urls'?(model.remote_model==='minimax-h3'?'.mp3,.wav':'audio/*'):'image/png,image/jpeg,image/webp'}" ${rows>1?'multiple':''}></div>`;
+    const select=(key,label,values)=>`<label>${label}<select data-field="${key}">${values.map(v=>`<option value="${v}" ${d[key]===v?'selected':''}>${key==='resolution'&&v==='4k'?'4K':v}</option>`).join('')}</select></label>`;
+    const wan=model.video_api==='wan',wanEdit=wan&&card.mode==='edit',kling=model.native_api==='kling';
+    const klingEdit=kling&&card.mode==='edit';
+    const refs=(key,label,rows=2)=>{
+      const accept=key==='video_urls'?((wan||kling||model.remote_model==='minimax-h3')?'video/mp4,video/quicktime':'video/mp4,video/webm'):key==='audio_urls'?((wan||model.remote_model==='minimax-h3')?'.mp3,.wav':'audio/*'):'image/png,image/jpeg,image/webp';
+      return `<div class="cloud-ref-zone" data-cloud-field="${key}"><label>${label}<textarea data-field="${key}" rows="${rows}" placeholder="https://…">${esc(d[key]||'')}</textarea></label><button type="button" class="quiet" data-cloud-upload="${key}" data-cloud-accept="${accept}" ${rows>1?'data-cloud-multiple':''}>＋ 选择文件直传 · 拖入 / 粘贴</button>${cloudRetries.get(card.id+':'+key)?.model===card.model&&cloudRetries.get(card.id+':'+key)?.mode===card.mode?`<button class="quiet" data-cloud-retry="${key}">重试上次直传 / 确认</button>`:''}</div>`;
+    };
     let html=`${model.available===false?'<p class="mode-note">当前 Key 的模型列表不包含此模型，请在设置中切换 Key 或重新选择模型。</p>':''}<p class="mode-note">${esc(model.note)}</p><label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>`;
     if(card.mode!=='text'){
-      const referenceKeys=model.type==='video'&&model.api_version==='v2'&&card.mode==='image'?['first_frame','last_frame']:['image_urls'];
-      if(model.type==='video'&&card.mode==='reference')referenceKeys.push('video_urls','audio_urls');
+      const frames=model.type==='video'&&usesCloudFrames(model)&&card.mode==='image';
+      const referenceKeys=wanEdit?['video_urls']:frames?['first_frame',...(!kling||model.kling_last_frame?['last_frame']:[])]:['image_urls'];
+      if((model.type==='video'&&card.mode==='reference')||klingEdit){
+        referenceKeys.push('video_urls');
+        if(!kling)referenceKeys.push('audio_urls');
+      }
       html+='<p class="reference-mention-help">选中提示词文字后点击素材替换为编号；也可在光标处插入。</p><div class="reference-mentions">'+referenceKeys.map(key=>`<div data-reference-field="${key}">${cloudReferenceMentions(d,key)}</div>`).join('')+'</div>';
       html+='<p class="mode-note">填写公网直链（每行一项），或选择文件直传到已配置的云存储。</p>';
-      if(model.type==='video'&&model.api_version==='v2'&&card.mode==='image')html+=refs('first_frame','首帧图片 URL',1)+refs('last_frame','尾帧图片 URL（可选）',1);
+      if(wanEdit)html+=refs('video_urls','原视频 URL',1)+'<p class="mode-note">在提示词里写明编辑或延长意图，提交时使用自适应画幅。</p>';
+      else if(frames)html+=refs('first_frame','首帧图片 URL',1)+(referenceKeys.includes('last_frame')?refs('last_frame','尾帧图片 URL（可选）',1):'');
       else html+=refs('image_urls',`参考图片 URL · 最多 ${model.image_ref_limit||model.ref_limit} 张（依填写顺序编号）`);
-      if(model.type==='video'&&card.mode==='reference')html+=refs('video_urls','参考视频 URL · 最多 3 段')+refs('audio_urls','参考音频 URL · 最多 3 段');
+      if(klingEdit)html+=refs('video_urls','待编辑视频 URL',1);
+      if(model.type==='video'&&card.mode==='reference')html+=refs('video_urls',`参考视频 URL · 最多 ${model.video_ref_limit||3} 段`)+(kling?'':refs('audio_urls',`参考音频 URL · 最多 ${model.audio_ref_limit||3} 段`));
     }
     if(model.type==='image'&&card.mode==='edit'&&model.image_api!=='openai')html+='<p class="mode-note">上传已圈选、涂鸦标记的图片，在提示词中说明编辑位置；也可填写 &lt;point&gt; 或 &lt;bbox&gt; 坐标标签。此处使用已有标记图，尚无内置画笔。</p>';
     if(model.remote_model==='minimax-h3'&&card.mode==='reference')html+=`<p class="mode-note">混合参考最多12项；视频、音频各最多3段，各类总时长不超过15秒，单段2–15秒。音频限MP3/WAV、每个≤15MB，须搭配图片或视频。保留音色时请写明：&lt;Audio 1&gt;仅参考音色，不复用原台词。服务端负责校验远程素材。</p>`;
-    if(model.type==='image'&&card.mode==='reference')html+='<p class="mode-note">至少两张参考图，提示词按上传顺序使用「图1」「图2」描述融合关系。</p>';
-    if(model.type==='image'&&card.mode==='series')html+='<p class="mode-note">可不填参考图。模型根据提示词生成关联组图，实际张数可能少于上限；参考图 + 最多生成张数不能超过 15。</p>';
+    if(!kling&&model.type==='image'&&card.mode==='reference')html+='<p class="mode-note">至少两张参考图，提示词按上传顺序使用「图1」「图2」描述融合关系。</p>';
+    if(!kling&&model.type==='image'&&card.mode==='series')html+='<p class="mode-note">可不填参考图。模型根据提示词生成关联组图，实际张数可能少于上限；参考图 + 最多生成张数不能超过 15。</p>';
     html+='<div class="parameter-grid">';
     if(model.type==='image'){
       html+=select('size','图片分辨率',model.sizes)+select('output_format','输出格式',model.output_formats);
-      if(model.optimize_modes.includes('fast'))html+=select('optimize_mode','提示词优化',model.optimize_modes);
-      if(card.mode==='series')html+=`<label>最多生成张数<input data-field="max_images" type="number" min="1" max="15" step="1" value="${d.max_images}"></label>`;
+      if(model.optimize_modes?.includes('fast'))html+=select('optimize_mode','提示词优化',model.optimize_modes);
+      if(card.mode==='series')html+=`<label>${kling?'组图张数':'最多生成张数'}<input data-field="max_images" type="number" min="${kling?2:1}" max="${kling?10:15}" step="1" value="${d.max_images}"></label>`;
       if(model.image_api==='openai')html+=select('quality','画质',model.qualities)+select('background','背景',['auto','opaque','transparent'])+`<label>生成张数<input data-field="n" type="number" min="1" max="10" step="1" value="${d.n}"></label><p class="mode-note">透明背景请选择 PNG 或 WebP。</p>`;
+      else if(kling){
+        html+=select('ratio','画面比例',model.ratios);
+        if(card.mode!=='series')html+=`<label>生成张数<input data-field="n" type="number" min="1" max="9" step="1" value="${d.n}"></label>`;
+      }
       else html+=`<label class="cloud-checkbox"><input data-field="watermark" type="checkbox" ${d.watermark?'checked':''}>AI 生成水印</label>`;
     }
-    else{
-      html+=select('resolution','视频分辨率',model.resolutions)+select('ratio','画面比例',['16:9','4:3','1:1','3:4','9:16','21:9',...(model.api_version==='v1'&&card.mode==='image'?['adaptive']:[])])+`<label>时长 / 秒<input data-field="duration" type="number" min="${model.min_duration||4}" max="${model.max_duration||15}" step="1" value="${d.duration}"></label>`;
-      if(model.api_version==='v2')html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
+    else if(kling){
+      html+=select('resolution','视频分辨率',model.resolutions);
+      if(['text','reference'].includes(card.mode)){
+        const ratios=card.mode==='reference'&&model.kling_version.startsWith('4.0')?[...model.ratios,'adaptive']:model.ratios;
+        html+=select('ratio','画面比例',ratios);
+      }
+      if(!klingEdit){
+        const durations=model.duration_options.length?model.duration_options:(model.kling_version==='o1'&&card.mode!=='reference'?[5,10]:[]);
+        html+=durations.length?select('duration','时长 / 秒',durations):`<label>时长 / 秒<input data-field="duration" type="number" min="${model.min_duration}" max="${model.max_duration}" step="1" value="${d.duration}"></label>`;
+      }
+      if(model.kling_audio==='optional')html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
+      if(model.kling_hdr)html+=`<label class="cloud-checkbox"><input data-field="kling_hdr" type="checkbox" ${d.kling_hdr?'checked':''} ${d.resolution==='720p'?'disabled':''}>HDR（1080p / 4K）</label>`;
     }
-    return html+'</div><p class="mode-note">图片请求完成前请保持应用开启。提交后由云端计费并处理。结果按提交时选择保存到本机或云存储；在线版保存到云存储。视频可在重启后继续查询。云端接口暂不支持取消任务。</p><button class="generate" '+(model.available===false?'disabled':'')+'>生成'+(card.type==='image'?'图片':'视频')+' ↗</button><p class="card-feedback" role="status"></p>';
+    else{
+      const seedanceEdit=card.mode==='reference'&&model.remote_model.includes('-seedance-2-5-');
+      if(seedanceEdit)html+='<p>编辑原视频时，添加一段 4–30 秒的视频，并选择 adaptive，提交时会沿用原画幅和时长。</p>';
+      html+=select('resolution','视频分辨率',model.resolutions)+(wanEdit?'':select('ratio','画面比例',['16:9','4:3','1:1','3:4','9:16','21:9',...((model.api_version==='v1'&&card.mode==='image')||wan||seedanceEdit?['adaptive']:[])]))+`<label>时长 / 秒${wan?'（-1 为智能时长）':''}<input data-field="duration" type="number" min="${wan?-1:(model.min_duration||4)}" max="${model.max_duration||15}" step="1" value="${d.duration}"></label>`;
+      if(model.api_version==='v2'||wan)html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
+    }
+    const delivery=kling?'已受理的任务可在重启后继续查询。结果按提交时选定的位置归档。费用在 TokenMart 账单查看。':'图片请求完成前请保持应用开启。提交后由云端计费并处理。结果按提交时选择保存到本机或云存储；在线版保存到云存储。视频可在重启后继续查询。云端接口暂不支持取消任务。';
+    return html+'</div><p class="mode-note">'+delivery+'</p><button class="generate" '+(model.available===false?'disabled':'')+'>生成'+(card.type==='image'?'图片':'视频')+' ↗</button><p class="card-feedback" role="status"></p>';
   }
   function videoFrameTools(url){
     return `<div class="video-frame-tools" data-frame-url="${esc(url)}" role="group" aria-label="视频提帧"><span class="frame-tools-caption">提帧</span><button class="quiet" data-extract-frame="last" title="提取视频最后一帧">最后一帧</button><span class="frame-tools-divider" aria-hidden="true"></span><div class="frame-time-group"><label class="frame-time-input"><input class="frame-seconds" type="number" min="0" step="0.1" value="0" aria-label="提取帧的秒数"><span>秒</span></label><button class="quiet" data-extract-frame="time" title="提取指定秒数的画面">按秒提取</button></div></div>`;
@@ -796,7 +855,7 @@
   });
   $('#canvas-world').addEventListener('change',async event=>{
     const el=event.target.closest('[data-card]');if(!el)return;const card=cardById(el.dataset.card);
-    if(['turbo_mode','h3_sampling','h3_upscale','h3_two_stage','h3_first_scale'].includes(event.target.dataset.field)){const field=event.target.dataset.field;const top=el.querySelector('.card-content').scrollTop;renderCard(card);el.querySelector('.card-content').scrollTop=top;el.querySelector('[data-field='+field+']').focus({preventScroll:true});return;}
+    if((state.models.find(model=>model.id===card.model)?.kling_hdr&&event.target.dataset.field==='resolution')||['turbo_mode','h3_sampling','h3_upscale','h3_two_stage','h3_first_scale'].includes(event.target.dataset.field)){const field=event.target.dataset.field;const top=el.querySelector('.card-content').scrollTop;renderCard(card);el.querySelector('.card-content').scrollTop=top;el.querySelector('[data-field='+field+']').focus({preventScroll:true});return;}
     if(event.target.hasAttribute('data-credential')){
       card.credential_id=event.target.value;changed();renderCard(card);return;
     }
@@ -1076,7 +1135,8 @@
   async function addCloudReferences(card,key,files){
     if(importing||!files.length)return;
     const d=draft(card),project=state.project,mode=card.mode,model=card.model,spec=state.models.find(m=>m.id===model);
-    const single=['first_frame','last_frame'].includes(key),limit=single?1:key==='image_urls'?(spec.image_ref_limit||spec.ref_limit):3;
+    const single=['first_frame','last_frame'].includes(key)||((spec.video_api==='wan'||spec.native_api==='kling')&&mode==='edit'&&key==='video_urls');
+    const limit=single?1:key==='image_urls'?(spec.image_ref_limit||spec.ref_limit):key==='video_urls'?(spec.video_ref_limit||3):(spec.audio_ref_limit||3);
     const old=(d[key]||'').split(/\s+/).filter(Boolean),kind=key==='video_urls'?'video/':key==='audio_urls'?'audio/':'image/';
     if(files.some(f=>!f.type.startsWith(kind))){tell('请选择对应类型的素材');return;}
     if(files.length+(single?0:old.length)>limit){tell(`此字段最多 ${limit} 项素材`);return;}
@@ -1124,6 +1184,16 @@
   $('.studio-brand').onclick=event=>{event.preventDefault();dashboard().catch(e=>tell(e.message));};
   $('#studio-logout').onclick=async()=>{try{if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');await save();await request('/api/logout',{});location.reload();}catch(e){tell(e.message);}};
   window.addEventListener('beforeunload',event=>{if(importing||uploading||window.directorComments?.busy()||state.version!==state.saved){event.preventDefault();event.returnValue='';}});
+  function modelPath(project) {
+    return window.directorCloud && project && !window.directorPublicShare
+      ? '/api/projects/' + project.block_id + '/models'
+      : '/api/models';
+  }
+  function applyModels(data) {
+    state.models = data.models;
+    state.inferenceCredentials = data.inference_credentials || {keys: []};
+    state.modelError = data.model_error;
+  }
   window.directorStudio={
     addSpeechAsset:async(asset,projectId)=>{
       if(!state.project||state.project.block_id!==projectId)throw Error('项目已切换，请回到原项目添加配音');
@@ -1134,8 +1204,8 @@
     },
     changed, describeMedia, cardName, materials:()=>state.project ? commentMaterials() : [],
     save, openProject, refreshProject, busy:()=>!!(drag||wireDrag||boxImport||uploading||importing||window.directorComments?.busy()||[...(window.directorTimeline?.instances.values()||[])].some(i=>i.busy())), dirty:()=>state.version!==state.saved, currentProject:()=>state.project,
-    async refreshModels(){const data=await request('/api/models');state.models=data.models;state.inferenceCredentials=data.inference_credentials||{keys:[]};if(data.model_error)tell(data.model_error);if(state.project)renderCanvas();},
-    async enter(user){state.user=user;document.body.classList.add('studio-active');$('#studio').hidden=false;$('#studio-account').textContent=user.login;try{const data=await request('/api/models');state.models=data.models;state.inferenceCredentials=data.inference_credentials||{keys:[]};if(!data.online)tell('ComfyUI 未连接，仅影响本地模型；云端模型可通过 service-inference 设置使用。');await dashboard();}catch(error){tell(error.message);}},
+    async refreshModels(){const project=state.project;const data=await request(modelPath(project));if(state.project!==project)return;applyModels(data);if(data.model_error)tell(data.model_error);if(project)renderCanvas();},
+    async enter(user){state.user=user;document.body.classList.add('studio-active');$('#studio').hidden=false;$('#studio-account').textContent=user.login;try{const data=await request('/api/models');applyModels(data);if(!data.online&&!window.directorCloud)tell('ComfyUI 未连接，仅影响本地模型；云端模型可通过 service-inference 设置使用。');await dashboard();}catch(error){tell(error.message);}},
     leave(){cancelBoxImport();clearTimeout(state.polling);clearTimeout(state.timer);state.user=null;state.project=null;updateElapsedClocks();state.version=state.saved=0;$('#studio').hidden=true;document.body.classList.remove('studio-active');}
   };
 })();

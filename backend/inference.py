@@ -16,14 +16,16 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 import tornado.web
 
 from backend.inference_models import BY_ID, PROVIDER
+from backend import kling_native
 from backend.workspace import PrivateHandler, owned, ID
-from backend.cloud_storage import StorageError
+from backend.cloud_storage import TTL, StorageError, StorageProfileChanged
 from backend.billing import reported_cost, job_cost, log_charges
 
 BASE_URL = 'https://model.service-inference.ai'
 ACTIVE = ('submitting', 'queued', 'running')
 RATIOS = ['16:9','4:3','1:1','3:4','9:16','21:9']
 MAX_OUTPUT = 210 * 1024 * 1024
+VIDEO_REFERENCE_TTL = 60 * 60
 
 
 def load_keys(config):
@@ -102,13 +104,13 @@ async def refresh_profile(profile):
     profile.update(models=models,models_checked_at=int(time.time()))
 
 
-async def model_access(config,manager,all_keys=False):
+async def model_access(config,manager,all_keys=False,key_ids=None):
     async with manager.lock:
         value=load_keys(config);error=None
         profiles=[p for p in value['keys'] if p['id'] in enabled_ids(value)] if all_keys else [key_profile(value)]
         allowed=set()
         for profile in profiles:
-            if not profile:continue
+            if not profile or key_ids and profile['id'] not in key_ids:continue
             if profile.get('models') is None:
                 try:await refresh_profile(profile);save_keys(config,value)
                 except ProviderError as e:error=str(e)
@@ -169,7 +171,8 @@ async def api(key, path, data=None):
     try:
         response = await AsyncHTTPClient().fetch(HTTPRequest(BASE_URL + path,
             method='GET' if data is None else 'POST',
-            headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
+            headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
+                     'User-Agent': 'Hotpoor-Director/0.1'},
             body=None if data is None else json.dumps(data), connect_timeout=20,
             request_timeout=300 if data is not None else 45, follow_redirects=False))
     except HTTPClientError as error:
@@ -184,12 +187,25 @@ async def api(key, path, data=None):
             raise ValueError()
         if result.get('error'):
             raise ProviderError('service-inference：'+provider_error_message(200, result, response.headers, key))
-        request_id = response.headers.get('X-Request-Id')
-        if isinstance(request_id, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', request_id):
+        if path.startswith(('/text-to-video/kling-', '/image-to-video/kling-', '/omni-video/kling-',
+                            '/image-generation/kling-', '/tasks?')) and result.get('code') != 0:
+            code = result.get('code')
+            status = kling_native.ERROR_STATUS.get(code, 200) if isinstance(code, int) else 200
+            raise ProviderError('service-inference：'+provider_error_message(status, result, response.headers, key), status)
+        request_id = response.headers.get('X-Request-Id') or result.get('request_id')
+        if (isinstance(request_id, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', request_id)
+                and not request_id.startswith('sk-') and (not key or key not in request_id)):
             result['_request_id'] = request_id
         return result
     except (ValueError, TypeError):
         raise ProviderError('service-inference 返回了无法识别的响应') from None
+
+
+async def query_generation_task(key, model, task_id):
+    if model.get('native_api') == 'kling':
+        response = await api(key, kling_native.query_path(task_id))
+        return {'task': kling_native.task_response(response, task_id)}
+    return await api(key, '/' + model['api_version'] + '/video/tasks/' + quote(task_id, safe=''))
 
 
 class InferenceSettingsHandler(PrivateHandler):
@@ -274,7 +290,12 @@ class InferenceCostHandler(PrivateHandler):
             raise tornado.web.HTTPError(400, reason='仅支持查询 service-inference 视频任务费用')
         if body.get('status') in ACTIVE:
             raise tornado.web.HTTPError(409, reason='任务进行中，完成后可查询费用')
-        config = self.settings['config']
+        settings = self.settings
+        if body.get('canvas_credentials'):
+            if self.collaboration_project != body['project_id'] or self.collaboration_role not in ('owner', 'admin', 'editor'):
+                raise tornado.web.HTTPError(403, reason='仅画布编辑成员可查询此任务费用')
+            settings = self.application.settings
+        config = settings['config']
         if config.get('cloud_owner') and body.get('credential_owner', body.get('owner_id')) != config['cloud_owner']:
             raise tornado.web.HTTPError(403, reason='请由生成任务的账号查询费用')
         remote_id = body.get('remote_task_id')
@@ -287,14 +308,14 @@ class InferenceCostHandler(PrivateHandler):
         if not model:
             raise tornado.web.HTTPError(400, reason='无法识别此记录的模型接口版本')
         try:
-            response = await api(key, '/' + model['api_version'] + '/video/tasks/' + quote(remote_id, safe=''))
+            response = await query_generation_task(key, model, remote_id)
         except ProviderError as error:
             raise tornado.web.HTTPError(502, reason=str(error))
         cost = reported_cost(response)
         patch = {'cost_checked_at': int(time.time() * 1000)}
         if cost:
             patch['cost'] = cost
-        await self.settings['inference_manager'].update(job_id, **patch)
+        await settings['inference_manager'].update(job_id, **patch)
         self.finish({'cost': cost or job_cost(body), 'reported': cost is not None,
                      'checked_at': patch['cost_checked_at'],
                      'message': '已读取服务返回费用' if cost else '任务接口未返回费用；请到服务商账单核对，未知费用不计为零元'})
@@ -352,14 +373,14 @@ def urls(data, key, limit):
     return values
 
 
-async def resolve_references(handler, data):
+async def resolve_references(handler, data, *, expires_in=TTL):
     from backend.cloud_storage import resolve_url
     result=dict(data)
     for field in ('image_urls','video_urls','audio_urls'):
         if isinstance(result.get(field),str):
-            result[field]='\n'.join([await resolve_url(handler,url.strip()) for url in result[field].splitlines() if url.strip()])
+            result[field]='\n'.join([await resolve_url(handler,url.strip(),expires_in=expires_in) for url in result[field].splitlines() if url.strip()])
     for field in ('first_frame','last_frame'):
-        if isinstance(result.get(field),str):result[field]=await resolve_url(handler,result[field])
+        if isinstance(result.get(field),str):result[field]=await resolve_url(handler,result[field],expires_in=expires_in)
     return result
 
 
@@ -369,6 +390,8 @@ def payload_for(model, mode, data):
         raise ValueError('请填写提示词（最多 12000 字符）')
     if mode not in model['modes']:
         raise ValueError('模型不支持此模式')
+    if model.get('native_api') == 'kling':
+        return kling_native.payload(model, mode, data)
     p = {'model': model['remote_model'], 'prompt': prompt}
     images = urls(data, 'image_urls', model.get('image_ref_limit',model['ref_limit'])) if mode != 'text' else []
     if model['type'] == 'image':
@@ -406,26 +429,35 @@ def payload_for(model, mode, data):
         if images:
             p['image'] = images
         return p
-    duration = data.get('duration', 5)
+    wan = model.get('video_api') == 'wan'
+    video_limit = 1 if mode == 'edit' else model.get('video_ref_limit', 3)
+    videos = urls(data, 'video_urls', video_limit) if mode in ('reference', 'edit') else []
+    if mode == 'edit' and not videos:
+        raise ValueError('请填写一段原视频 URL')
+    ratio = data.get('ratio', '16:9')
+    supports_video_edit = '-seedance-2-5-' in model['remote_model'] and len(videos) == 1
+    video_edit = supports_video_edit and (ratio == 'adaptive' or data.get('duration') == -1)
+    duration = -1 if video_edit else data.get('duration', 5)
     minimum,maximum=model.get('min_duration',4),model.get('max_duration',15)
-    if not isinstance(duration, (int, float)) or isinstance(duration, bool) or duration != int(duration) or not minimum <= duration <= maximum:
+    if not (video_edit or (wan and duration == -1)) and (not isinstance(duration, (int, float)) or isinstance(duration, bool) or duration != int(duration) or not minimum <= duration <= maximum):
         raise ValueError(f'视频时长需为 {minimum}–{maximum} 秒整数')
     resolution = data.get('resolution', model['resolutions'][0])
-    ratio = data.get('ratio','16:9')
-    if resolution not in model['resolutions'] or ratio not in RATIOS + (['adaptive'] if model['api_version']=='v1' and images else []):
+    if video_edit or (wan and mode == 'edit'):
+        ratio = 'adaptive'
+    if resolution not in model['resolutions'] or ratio not in RATIOS + (['adaptive'] if wan or video_edit or (model['api_version']=='v1' and images) else []):
         raise ValueError('不支持的分辨率或画面比例')
     content = [{'type':'text','text':prompt}]
     def add(kind, values, role):
         for value in values:
             content.append({'type':kind+'_url', kind+'_url':{'url':value}, 'role':role})
-    if mode == 'reference':
-        videos, audios = urls(data,'video_urls',3), urls(data,'audio_urls',3)
+    if mode in ('reference', 'edit'):
+        audios = urls(data, 'audio_urls', model.get('audio_ref_limit', 3))
         if not 1 <= len(images)+len(videos)+len(audios) <= model['ref_limit']:
             raise ValueError(f"请填写 1–{model['ref_limit']} 项参考素材")
         if model['remote_model']=='minimax-h3' and audios and not (images or videos):
             raise ValueError('H3 音频参考须搭配至少一张图片或一段视频')
         add('image',images,'reference_image'); add('video',videos,'reference_video'); add('audio',audios,'reference_audio')
-    elif model['api_version'] == 'v1':
+    elif model['api_version'] == 'v1' and not wan:
         if data.get('audio_urls','').strip() or data.get('video_urls','').strip():
             raise ValueError('视频或音频参考请选择多元素参考模式')
         if mode != 'text' and not images:
@@ -438,7 +470,7 @@ def payload_for(model, mode, data):
             raise ValueError('请填写首帧图片 URL')
         add('image',first,'first_frame'); add('image',last,'last_frame')
     p = dict(model=model['remote_model'], content=content, duration=int(duration), resolution=resolution, ratio=ratio)
-    if model['api_version']=='v2':
+    if model['api_version']=='v2' or wan:
         if not isinstance(data.get('generate_audio',True), bool):
             raise ValueError('音频选项格式不正确')
         p['generate_audio'] = data.get('generate_audio',True)
@@ -531,7 +563,7 @@ def remote_progress(task):
 
 
 class InferenceManager:
-    poll_intervals = {'v1': 15, 'v2': 10}
+    poll_intervals = {'v1': 15, 'v2': 10, 'kling': 10}
 
     def __init__(self, config, pool):
         self.config, self.pool = config, pool
@@ -556,21 +588,56 @@ class InferenceManager:
 
     async def start(self):
         async with self.pool.connection() as conn:
-            rows = await (await conn.scan("SELECT * FROM entities WHERE body->>'provider'=%s AND body->>'status' IN ('submitting','queued','running')", (PROVIDER,))).fetchall()
+            rows = await (await conn.scan("SELECT * FROM entities WHERE body->>'kind'='generation' AND body->>'provider'=%s AND body->>'status' IN ('submitting','queued','running')", (PROVIDER,))).fetchall()
         for row in rows:
             if self.config.get('cloud_owner') and row['body'].get('credential_owner', row['body'].get('owner_id')) != self.config['cloud_owner']:
                 continue
-            if row['body'].get('remote_task_id'):
-                self.launch(row['block_id'], row['body'])
+            body = row['body']
+            job_id = row['block_id']
+            if self.config.get('generation_handoff_port') and body.get('generation_worker') != self.config['generation_worker']:
+                if job_id not in self.tasks:
+                    self.track(job_id, self.wait_for_previous_worker(job_id))
+            elif body.get('remote_task_id'):
+                self.launch(job_id, body)
             else:
-                await self.update(row['block_id'], status='failed', error='应用在提交期间关闭，云端受理结果未确认；请先在服务控制台核对，勿直接重复生成')
+                await self.interrupted_submission(job_id)
 
-    def launch(self, job_id, body, payload=None):
-        if job_id in self.tasks:
-            return
-        task = asyncio.create_task(self.run(job_id, dict(body), payload))
+    async def interrupted_submission(self, job_id):
+        await self.update(job_id, status='failed', error='应用在提交期间关闭，云端受理结果未确认；请先在服务控制台核对，勿直接重复生成')
+
+    async def wait_for_previous_worker(self, job_id):
+        # The previous process continues to own requests already in flight.
+        # On three consecutive loopback health failures, resume only known upstream tasks.
+        misses = 0
+        port = self.config['generation_handoff_port']
+        while True:
+            async with self.pool.connection() as conn:
+                row = await (await conn.execute('SELECT body FROM entities WHERE block_id=%s', (job_id,), block_id=job_id)).fetchone()
+            if not row or row['body'].get('status') not in ACTIVE:
+                return
+            try:
+                response = await AsyncHTTPClient().fetch(f'http://127.0.0.1:{port}/health', follow_redirects=False, request_timeout=3)
+                healthy = response.code == 200
+            except (HTTPClientError, OSError):
+                healthy = False
+            misses = 0 if healthy else misses + 1
+            if misses >= 3:
+                body = row['body']
+                if body.get('remote_task_id'):
+                    await self.run(job_id, dict(body), None)
+                else:
+                    await self.interrupted_submission(job_id)
+                return
+            await asyncio.sleep(10)
+
+    def track(self, job_id, work):
+        task = asyncio.create_task(work)
         self.tasks[job_id] = task
         task.add_done_callback(lambda _: self.tasks.pop(job_id, None))
+
+    def launch(self, job_id, body, payload=None):
+        if job_id not in self.tasks:
+            self.track(job_id, self.run(job_id, dict(body), payload))
 
     async def close(self):
         tasks = list(self.tasks.values())
@@ -619,8 +686,10 @@ class InferenceManager:
         result = []
         if not isinstance(outputs,list) or not 1 <= len(outputs) <= 15:
             raise ValueError('任务没有返回有效生成文件')
+        model = BY_ID.get(body.get('model'), {})
+        default_extension = 'mp4' if body['type'] == 'video' else 'png' if model.get('native_api') == 'kling' else 'jpg'
         for index, output in enumerate(outputs):
-            extension = 'mp4' if body['type']=='video' else 'jpg'
+            extension = default_extension
             if isinstance(output,dict) and output.get('output_format') in ('png', 'webp'):
                 extension = output['output_format']
             filename = f'{job_id}-{index}.{extension}'
@@ -674,14 +743,23 @@ class InferenceManager:
                     body.update(pinned)
                     await self.update(job_id, **pinned)
             model = BY_ID[body['model']]
+            kling = model.get('native_api') == 'kling'
             if payload is not None:
                 async with self.slots:
                     await self.update(job_id,status='running')
                     if '/api/storage/uploads/' in json.dumps(body.get('params',{})):
                         from types import SimpleNamespace
                         reader=SimpleNamespace(projects=self.pool,owner=body['owner_id'],settings={'config':self.config})
-                        payload=payload_for(model,body['mode'],await resolve_references(reader,body['params']))
-                    endpoint = ('/v1/images/edits' if model.get('image_api') == 'openai' and payload.get('images') else '/v1/images/generations') if body['type']=='image' else '/'+model['api_version']+'/video/generate'
+                        expires_in = VIDEO_REFERENCE_TTL if body['type'] == 'video' else TTL
+                        references = await resolve_references(reader, body['params'], expires_in=expires_in)
+                        payload = payload_for(model, body['mode'], references)
+                    if kling:
+                        endpoint = kling_native.submit_path(model, body['mode'])
+                        payload = {**payload, 'options': {'external_task_id': job_id}}
+                    elif body['type'] == 'image':
+                        endpoint = '/v1/images/edits' if model.get('image_api') == 'openai' and payload.get('images') else '/v1/images/generations'
+                    else:
+                        endpoint = '/' + model['api_version'] + '/video/generate'
                     await self.mark_stage(job_id,body,'requesting_upstream',once=True)
                     response = await api(key, endpoint, payload)
                     await self.mark_stage(job_id,body,'upstream_accepted',once=True)
@@ -690,10 +768,10 @@ class InferenceManager:
                     await self.update(job_id, cost=cost, cost_checked_at=int(time.time() * 1000))
                 if response.get('_request_id'):
                     await self.update(job_id, remote_request_id=response['_request_id'])
-                if body['type']=='image':
+                if body['type']=='image' and not kling:
                     await self.complete(job_id,body,response.get('data'),response.get('usage'))
                     return
-                task = response.get('task',{})
+                task = kling_native.task_response(response) if kling else response.get('task',{})
                 remote_id = task.get('id')
                 if not isinstance(remote_id,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,200}',remote_id):
                     raise ProviderError('提交响应未返回任务 ID；请在服务控制台确认，勿重复提交')
@@ -707,7 +785,7 @@ class InferenceManager:
                     if body.get('pending_outputs'):
                         task = {'status':'completed','outputs':body['pending_outputs'],'usage':body.get('pending_usage')}
                     else:
-                        response = await api(key,'/'+model['api_version']+'/video/tasks/'+quote(body['remote_task_id'],safe=''))
+                        response = await query_generation_task(key, model, body['remote_task_id'])
                         task = response.get('task')
                     if not isinstance(task,dict):
                         raise ProviderError('任务查询响应不完整，稍后重试')
@@ -728,6 +806,8 @@ class InferenceManager:
                         await self.complete(job_id,body,task.get('outputs'),task.get('usage') or task.get('metadata',{}).get('usage'))
                         return
                     await self.update(job_id,status='queued' if status in ('pending','preparing') else 'running',remote_status=status,error=None,progress=remote_progress(task))
+                except StorageProfileChanged:
+                    raise
                 except (ProviderError,HTTPClientError,OSError,ValueError,StorageError,tornado.web.HTTPError) as error:
                     if isinstance(error, ProviderError) and error.code in (401,403,404):
                         await self.update(job_id,status='failed',error=str(error)+'；远端任务不会被取消，请在控制台核对任务 '+body['remote_task_id'])
@@ -747,12 +827,20 @@ class InferenceManager:
                 await asyncio.sleep(min(interval, 2) if status == 'preparing' else interval)
         except asyncio.CancelledError:
             raise
+        except StorageProfileChanged as error:
+            stage = body.get('_output_phase', 'downloading')
+            await self.update(job_id, status='failed', remote_status='completed', error=str(error),
+                              progress={'phase': 'failed'},
+                              failure={'stage': stage, 'at': int(time.time()*1000)})
         except Exception as error:
             message=str(error) if isinstance(error,ProviderError) else '云端提交或结果保存失败，请在服务控制台核对结果后再操作'
             await self.update(job_id,status='failed',error=message)
 
 
 async def submit(handler, project_id, data):
+    from backend.canvas_resources import load as load_canvas_resources, selected_generation_keys
+    from backend.cloud_storage import generation_storage, access_domain, fingerprint
+
     project = await owned(handler.projects, project_id, handler.owner, 'project')
     card = next((c for c in project['body']['canvas']['cards'] if c['id']==data.get('card_id')),None)
     model = BY_ID.get(data.get('model'))
@@ -765,44 +853,67 @@ async def submit(handler, project_id, data):
         payload=payload_for(model,data.get('mode'),await resolve_references(handler,data))
     except (ValueError,TypeError,OverflowError) as error:
         raise tornado.web.HTTPError(400,reason=str(error))
-    manager=handler.settings['inference_manager']
+    personal = handler.settings
+    owner_settings = handler.application.settings if personal['config'].get('cloud_mode') else personal
+    shared = load_canvas_resources(owner_settings['config'], project_id)
+    key_ids = shared.get('generation_key_ids')
+    settings = owner_settings if key_ids else personal
+    config = settings['config']
+    manager = settings['inference_manager']
     async with manager.lock:
-        credentials=load_keys(handler.settings['config']);credential=key_profile(credentials,data.get('credential_id') or None)
-        from backend.cloud_storage import load, active_id, access_domain, fingerprint
-        config = handler.settings['config']
+        credentials = load_keys(config)
+        credential = key_profile(selected_generation_keys(credentials, key_ids), data.get('credential_id') or None)
         destination = 'cloud' if config.get('cloud_mode') else data.get('output_storage', 'local')
         if destination not in ('local', 'cloud'):
             raise tornado.web.HTTPError(400, reason='结果保存位置不正确')
         storage_fields = {'output_storage': destination}
         if destination == 'cloud':
-            storage = load(config); profile_id = active_id(storage)
-            profile = storage['profiles'].get(profile_id)
+            storage_config, profile_id, profile, shared_storage = generation_storage(handler, shared)
             if not profile:
-                raise tornado.web.HTTPError(400, reason='请先保存并启用云存储，用于保存生成结果')
+                message = '画布绑定的云存储已删除，请联系所有者重新配置' if shared_storage else '请先保存并启用云存储，用于保存生成结果'
+                raise tornado.web.HTTPError(400, reason=message)
             if not access_domain(profile).startswith('https://'):
                 raise tornado.web.HTTPError(400, reason='生成结果云存储访问域名必须使用 HTTPS')
             storage_fields.update(storage_profile_id=profile_id, storage_profile_name=profile.get('name') or profile.get('provider', '云存储'),
                                   storage_profile_fingerprint=fingerprint(profile))
+            if storage_config.get('cloud_owner'):
+                storage_fields['storage_owner'] = storage_config['cloud_owner']
         if credential and credential['id'] not in enabled_ids(credentials):
             raise tornado.web.HTTPError(400,reason='所选生成 AK 未启用，请在设置中勾选启用或在卡片选择其他 AK')
         if not credential:
-            raise tornado.web.HTTPError(400,reason='请先在 service-inference 设置中保存 API Key')
+            message = '请选择此画布已启用的生成 AK' if key_ids else '请先在 service-inference 设置中保存 API Key'
+            raise tornado.web.HTTPError(400, reason=message)
         if credential.get('models') is None:
-            try:await refresh_profile(credential);save_keys(handler.settings['config'],credentials)
+            try:await refresh_profile(credential);save_keys(config,credentials)
             except ProviderError as error:raise tornado.web.HTTPError(502,reason=str(error))
         if model['remote_model'] not in {m['id'] for m in credential['models']}:raise tornado.web.HTTPError(403,reason='所选 AK 的模型列表不包含此模型，请在卡片选择其他 AK 或模型')
         # Explicit allowlist keeps credentials and arbitrary client fields out of history.
-        fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n')
+        fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr')
         params={k:data[k] for k in fields if k in data}
         params.update({k:payload[k] for k in ('size','resolution','ratio','duration','generate_audio') if k in payload})
-        body=dict(provider=PROVIDER,kind='generation',credential_owner=getattr(handler,'user',{'user_id':handler.owner})['user_id'],created_by=getattr(handler,'user',{'user_id':handler.owner}),credential_id=credential['id'],credential_name=credential['name'],owner_id=handler.owner,project_id=project_id,card_id=card['id'],
+        if model.get('native_api') == 'kling':
+            settings = payload['settings']
+            if card['type'] == 'image':
+                params.update(size=settings['resolution'], ratio=settings['aspect_ratio'], output_format='png')
+            else:
+                params.update(resolution=settings['resolution'], ratio=settings.get('aspect_ratio','adaptive'),
+                              duration=settings.get('duration', -1))
+        actor = getattr(handler, 'user', {'user_id': handler.owner})
+        body=dict(provider=PROVIDER,kind='generation',credential_owner=config.get('cloud_owner',actor['user_id']),created_by=actor,credential_id=credential['id'],credential_name=credential['name'],owner_id=handler.owner,project_id=project_id,card_id=card['id'],
                   type=card['type'],model=model['id'],mode=data['mode'],params=params,refs=[],ref_info={},
                   status='submitting',outputs=[],usage={'tokens':None},submitted_at=time.time_ns()//1_000_000, **storage_fields)
+        if key_ids:
+            body['canvas_credentials'] = True
+        if config.get('generation_worker'):
+            body['generation_worker'] = config['generation_worker']
         async with handler.jobs.connection() as conn:
             inserted=await (await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING block_id',(job_id,Jsonb(body)), block_id=job_id)).fetchone()
         if inserted:
             manager.launch(job_id,body,payload)
-    handler.finish(await owned(handler.jobs,job_id,handler.owner,'generation'))
+    row = await owned(handler.jobs, job_id, handler.owner, 'generation')
+    if row['body']['project_id'] != project_id:
+        raise tornado.web.HTTPError(404, reason='生成任务不属于此画布')
+    handler.finish(row)
 
 
 async def serve_output(handler, output):
