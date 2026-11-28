@@ -86,6 +86,51 @@ def test_device_authorization_scoping_revocation_and_expiry(gateway):
     assert c.get('/hotpoor/director/api/me').status_code == 401
 
 
+def test_access_key_calls_catalog_and_models_without_browser_session(gateway):
+    client, app, _ = gateway
+    user_id = uuid.uuid4().hex
+    login_name = 'device:director-test-' + user_id
+    session = secrets.token_urlsafe(32)
+    with app.db() as db:
+        db.execute('INSERT INTO auth_accounts(user_id) VALUES(%s)', (user_id,))
+        db.execute('INSERT INTO index_login(login,user_id,email_verified) VALUES(%s,%s,false)', (login_name, user_id))
+        db.execute('INSERT INTO auth_sessions(token_hash,login,expires_at) VALUES(%s,%s,%s)',
+                   (app.digest(session), login_name, app.now() + 600000))
+    login(client, {'token': session})
+    keys_path = '/hotpoor/director/auth/keys'
+    created = client.post(keys_path, json={'name': 'Server integration', 'expires_at': None})
+    assert created.status_code == 200, created.text
+    key = created.json()['access_key']
+    key_id = client.get(keys_path).json()['keys'][0]['key_id']
+    client.cookies.clear()
+    client.headers.clear()
+    with app.db() as db:
+        db.execute('DELETE FROM auth_sessions WHERE token_hash=%s', (app.digest(session),))
+
+    api = '/hotpoor/director/api'
+    assert client.get(api + '/v1/models').status_code == 401
+    client.headers['Authorization'] = 'Bearer ' + key
+    catalog = client.get(api + '/sync/catalog')
+    assert catalog.status_code == 200, catalog.text
+    models = client.get(api + '/models')
+    alias = client.get(api + '/v1/models')
+    assert models.status_code == alias.status_code == 200, alias.text
+    assert models.json()['models'] == alias.json()['models']
+    assert client.post(keys_path, json={'name': 'Another key', 'expires_at': None}).status_code == 401
+
+    with app.db() as db:
+        db.execute('UPDATE index_login SET is_closed=true WHERE login=%s', (login_name,))
+    assert client.get(api + '/sync/catalog').status_code == 401
+    with app.db() as db:
+        db.execute('UPDATE index_login SET is_closed=false WHERE login=%s', (login_name,))
+        db.execute('UPDATE auth_accounts SET is_closed=true WHERE user_id=%s', (user_id,))
+    assert client.get(api + '/v1/models').status_code == 401
+    with app.db() as db:
+        db.execute('UPDATE auth_accounts SET is_closed=false WHERE user_id=%s', (user_id,))
+        db.execute('UPDATE director.access_keys SET revoked_at=%s WHERE key_id=%s', (app.now(), key_id))
+    assert client.get(api + '/v1/models').status_code == 401
+
+
 def test_shared_canvas_runtime_owner_isolation_and_static_prefix(gateway):
     c, app, users = gateway
     login(c, users[0])
