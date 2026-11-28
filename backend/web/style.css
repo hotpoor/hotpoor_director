@@ -193,7 +193,8 @@ img[data-preview]{cursor:zoom-in}#image-preview{position:fixed;inset:0;width:100
 
 #collaboration-dialog{width:min(780px,92vw);max-height:90vh;overflow:auto}#collaboration-dialog input[type=checkbox]{width:auto;display:inline}#collaboration-dialog p{line-height:1.7;overflow-wrap:anywhere}#collaboration-dialog p button{margin-left:12px}#collaboration-dialog a{color:#ddd}#collaboration-date[hidden],#collaboration-manage[hidden]{display:none}.project-readonly .resize-handle,.project-readonly .connection-port{pointer-events:none}
 
-#collaboration-dialog,#collaboration-join{border:1px solid #555;border-radius:10px;padding:24px;background:#181818;color:#eee}#collaboration-dialog::backdrop,#collaboration-join::backdrop{background:#000a;backdrop-filter:blur(5px)}#collaboration-join{width:min(520px,90vw)}#collaboration-join button{margin-right:12px}#collaboration-dialog form{display:grid;gap:10px;margin-bottom:20px}#collaboration-dialog h3{margin-top:24px}
+#collaboration-dialog,#collaboration-join{border:1px solid #555;border-radius:10px;padding:24px;background:#181818;color:#eee}#collaboration-dialog::backdrop,#collaboration-join::backdrop{background:#000a;backdrop-filter:blur(5px)}#collaboration-join{width:min(520px,90vw)}#collaboration-join button{margin-right:12px}#collaboration-dialog form:not([hidden]){display:grid;gap:10px;margin-bottom:20px}#collaboration-dialog h3{margin-top:24px}
+#collaboration-dialog[data-view=fees] > :not(.dialog-heading,.collaboration-resources-panel),#collaboration-dialog[data-view=fees] .collaboration-resources-panel > h3{display:none}
 .history-cost-summary{font-size:11px;color:#bbb;padding:6px 0 10px;line-height:1.6}
 #spending-dialog{width:min(1200px,94vw);max-width:1200px;max-height:90vh;overflow:auto;border:1px solid #555;border-radius:10px;background:#181818;color:#eee;padding:24px;font-size:12px;line-height:1.6}
 #spending-dialog::backdrop{background:#000a;backdrop-filter:blur(3px)}

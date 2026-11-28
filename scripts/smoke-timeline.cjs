@@ -39,6 +39,25 @@ with av.open(sys.argv[1],'w') as c:
     const bytes=fs.readFileSync(fixture);
     await js(`(()=>{const input=document.querySelector('#asset-upload'),dt=new DataTransfer();dt.items.add(new File([new Uint8Array(${JSON.stringify([...bytes])})],'镜头一 · 城市清晨.mp4',{type:'video/mp4'}));input.files=dt.files;input.dispatchEvent(new Event('change'));})()`);
     await wait("directorStudio.currentProject().body.canvas.cards.length===1");
+    if(process.argv.includes('--split-shortcuts')){
+      await js("directorTimeline.show();document.querySelector('#tl-scroll').focus();directorEditing.claim('timeline:main')");
+      await wait("directorEditing.held().includes('timeline:main')&&directorEditing.locks()['timeline:main']?.client===directorEditing.client");
+      for(let count=1;count<=2;count++){
+        await js("document.querySelector('#tl-add').click()");
+        await wait(`directorTimeline.data().clips.length===${count}`);
+      }
+      const press=(modifier,seconds)=>js(`directorTimeline.seek(${seconds});document.querySelector('#tl-scroll').dispatchEvent(new KeyboardEvent('keydown',{key:'b',${modifier}:true,bubbles:true,cancelable:true}));true`);
+      // The second clip is still selected, but the playhead is inside the first clip.
+      await press('metaKey',2);
+      await wait("directorTimeline.data().clips.map(c=>c.start).join(',')==='0,2,6'");
+      await press('ctrlKey',8);
+      await wait("directorTimeline.data().clips.map(c=>c.start).join(',')==='0,2,6,8'");
+      await js("directorStudio.save()");
+      await js("directorStudio.openProject(directorStudio.currentProject().block_id)");
+      if(!await js("directorTimeline.data().clips.map(c=>c.in).join(',')==='0,2,0,2'"))throw Error('Shortcut splits lost their source offsets');
+      console.log('Command+B and Ctrl+B split the clip at the playhead and saved both edits.');
+      return;
+    }
     async function rename(value){
       await js("document.querySelector('.rename-card').click()");
       await wait("!!document.querySelector('.director-message-dialog[open]')");

@@ -65,7 +65,7 @@
   const end=()=>Math.max(data().start,...data().clips.map(c=>c.start+c.duration),...data().subtitles.map(s=>startOf(s,data())+s.duration));
   function mutate(fn){if(!editable())return;if(key==='main')project().body.canvas.timeline ||= empty();fn(data());studio.changed();render();}
   const panel=document.createElement('section');panel.id=key==='main'?'timeline-panel':'timeline-panel-'+key;panel.className='timeline-panel';panel.dataset.editResource='timeline:'+key;panel.hidden=true;panel.setAttribute('aria-label','视频剪辑时间轴');
-  panel.innerHTML=`<div class="tl-toolbar"><strong>时间轴 <small>SEQUENCE / 01</small></strong><button id="tl-play" aria-label="播放时间轴">▶ 播放</button><output id="tl-time">0.00 s</output><button id="tl-home" class="quiet">回到开始线</button><button id="tl-set-start" class="quiet" data-edit>设为开始线</button><label>开始 <input id="tl-start" type="number" min="0" max="86400" step="0.01" data-edit> s</label><label><input id="tl-snap" type="checkbox" data-edit>磁吸</label><label>缩放 <input id="tl-zoom" type="range" min="4" max="240" step="1" aria-label="时间轴缩放"></label><button id="tl-close" class="quiet" aria-label="收起时间轴">✕</button></div><div class="tl-body"><div class="tl-monitor"><video id="tl-video" playsinline preload="metadata"></video><div id="tl-captions"></div><span id="tl-preview-empty">移动播放线预览</span></div><div class="tl-edit"><div class="tl-import"><select id="tl-source" aria-label="引入视频"></select><button id="tl-add" data-edit>＋ 接到末尾</button><button id="tl-subtitle" data-edit class="quiet">＋ 字幕</button></div><div id="tl-inspector"></div><p id="tl-notice" role="status">拖动片段移动，拖动两端裁剪 · 后放置片段覆盖重叠区 · Alt 暂停磁吸 · Ctrl/⌘ + 滚轮缩放</p></div></div><div id="tl-scroll" tabindex="0" aria-label="可横向滚动的时间轴"><div id="tl-tracks"><div id="tl-ruler"></div><div class="tl-lane tl-video-lane"><span>视频 / 后放置优先</span><div id="tl-clips"></div></div><div class="tl-lane tl-subtitle-lane"><span>字幕</span><div id="tl-subtitles"></div></div><div id="tl-origin" title="开始线：拖动设置播放起点"></div><div id="tl-playhead" title="播放线：拖动定位"></div></div></div>`;
+  panel.innerHTML=`<div class="tl-toolbar"><strong>时间轴 <small>SEQUENCE / 01</small></strong><button id="tl-play" aria-label="播放时间轴">▶ 播放</button><output id="tl-time">0.00 s</output><button id="tl-home" class="quiet">回到开始线</button><button id="tl-set-start" class="quiet" data-edit>设为开始线</button><label>开始 <input id="tl-start" type="number" min="0" max="86400" step="0.01" data-edit> s</label><label><input id="tl-snap" type="checkbox" data-edit>磁吸</label><label>缩放 <input id="tl-zoom" type="range" min="4" max="240" step="1" aria-label="时间轴缩放"></label><button id="tl-close" class="quiet" aria-label="收起时间轴">✕</button></div><div class="tl-body"><div class="tl-monitor"><video id="tl-video" playsinline preload="metadata"></video><div id="tl-captions"></div><span id="tl-preview-empty">移动播放线预览</span></div><div class="tl-edit"><div class="tl-import"><select id="tl-source" aria-label="引入视频"></select><button id="tl-add" data-edit>＋ 接到末尾</button><button id="tl-subtitle" data-edit class="quiet">＋ 字幕</button><button id="tl-split" data-edit class="quiet" title="在播放线切分视频（Ctrl+B / ⌘B）" aria-keyshortcuts="Control+B Meta+B">切分片段</button></div><div id="tl-inspector"></div><p id="tl-notice" role="status">拖动片段移动，拖动两端裁剪 · 后放置片段覆盖重叠区 · Alt 暂停磁吸 · Ctrl/⌘ + 滚轮缩放</p></div></div><div id="tl-scroll" tabindex="0" aria-label="可横向滚动的时间轴"><div id="tl-tracks"><div id="tl-ruler"></div><div class="tl-lane tl-video-lane"><span>视频 / 后放置优先</span><div id="tl-clips"></div></div><div class="tl-lane tl-subtitle-lane"><span>字幕</span><div id="tl-subtitles"></div></div><div id="tl-origin" title="开始线：拖动设置播放起点"></div><div id="tl-playhead" title="播放线：拖动定位"></div></div></div>`;
   panel.querySelectorAll('[id]').forEach(el=>{el.dataset.tl=el.id.slice(3);if(key!=='main')el.id=el.id.replace('tl-','tl-'+key+'-');});
   global$('#tl-sequences').append(panel);
   const pin=document.createElement('button');pin.className='quiet';pin.textContent='PIN 预览';panel.querySelector('.tl-toolbar').prepend(pin);
@@ -144,6 +144,42 @@
     }catch(e){if(project()===p)notice(e.message);}finally{probe.removeAttribute('src');probe.load();adding=false;if(project()===p)$('#tl-add').disabled=!editable();}
   };
   $('#tl-subtitle').onclick=()=>mutate(t=>{if(t.subtitles.length>=2000)return notice('最多 2000 条字幕');const c=t.clips.find(c=>c.id===selected)||activeClip(t,position);const s={id:uid(),text:'输入字幕',mode:c?'follow':'absolute',start:c?Math.max(0,Math.min(position-c.start,c.duration-.04)):Math.min(position,86397),duration:c?Math.min(3,c.duration-Math.max(0,Math.min(position-c.start,c.duration-.04))):3,...(c?{clip_id:c.id}:{})};t.subtitles.push(s);selected=s.id;});
+  function splitClip(){
+    if(!editable()||drag)return;
+    stop();
+    const t=data(),cut=position;
+    const clip=t.clips.find(c=>c.id===selected&&cut>=c.start&&cut<c.start+c.duration)||activeClip(t,cut);
+    if(!clip)return notice('请把播放线移到要切分的视频片段内');
+    const offset=cut-clip.start,remaining=clip.duration-offset;
+    if(offset<.04||remaining<.04)return notice('请把播放线移到片段内，切分后每段至少 0.04 秒');
+    if(t.clips.length>=500)return notice('时间轴最多 500 个视频片段');
+    const right={...clip,id:uid(),start:cut,in:clip.in+offset,duration:remaining};
+    const clips=t.clips.slice();
+    clips.splice(clips.indexOf(clip),1,{...clip,duration:offset},right);
+    const subtitles=t.subtitles.flatMap(sub=>{
+      if(sub.mode!=='follow'||sub.clip_id!==clip.id)return [sub];
+      const subEnd=sub.start+sub.duration;
+      if(subEnd<=offset)return [sub];
+      if(sub.start>=offset)return [{...sub,clip_id:right.id,start:sub.start-offset}];
+      return [
+        {...sub,duration:offset-sub.start},
+        {...sub,id:uid(),clip_id:right.id,start:0,duration:subEnd-offset},
+      ];
+    });
+    if(subtitles.length>2000)return notice('时间轴最多 2000 条字幕');
+    try{check({...t,clips,subtitles});}
+    catch(err){notice(err.message);return;}
+    mutate(sequence=>{Object.assign(sequence,{clips,subtitles});selected=right.id;});
+    scroll.focus({preventScroll:true});
+    notice(`已在 ${cut.toFixed(2)} 秒切分片段`);
+  }
+  $('#tl-split').onclick=splitClip;
+  panel.addEventListener('keydown',e=>{
+    if(e.key.toLowerCase()!=='b'||e.shiftKey||e.defaultPrevented||e.isComposing||!(e.ctrlKey||e.metaKey)||e.altKey||
+        e.target.closest('input, textarea, select, [contenteditable]')||!editable())return;
+    e.preventDefault();
+    if(!e.repeat)splitClip();
+  });
   $('#tl-snap').onchange=e=>mutate(t=>t.snap=e.target.checked);
   const setStart=n=>{if(Number.isFinite(n)&&n>=0&&n<=86400)mutate(t=>t.start=n);else render();};
   $('#tl-start').onchange=e=>setStart(Number(e.target.value));$('#tl-set-start').onclick=()=>setStart(position);

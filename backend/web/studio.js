@@ -20,6 +20,30 @@
     return data;
   }
   function tell(text) { $('#studio-message').textContent = text; $('#studio-message').hidden = !text; }
+  function projectInUrl() {
+    const query = new URLSearchParams(location.search);
+    const id = query.get('project');
+    return !query.has('share') && !window.directorPublicShare && /^[0-9a-f]{32}$/.test(id) ? id : null;
+  }
+  function updateProjectUrl(id) {
+    if (window.directorPublicShare) return;
+    const url = new URL(location.href);
+    if (id) url.searchParams.set('project', id);
+    else url.searchParams.delete('project');
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }
+  const copyProjectId = document.createElement('button');
+  copyProjectId.type = 'button';
+  copyProjectId.id = 'copy-project-id';
+  copyProjectId.className = 'quiet';
+  copyProjectId.textContent = '复制项目 ID';
+  $('.canvas-title').after(copyProjectId);
+  copyProjectId.onclick = async () => {
+    const id = state.project?.block_id;
+    if (!id) return;
+    try { await navigator.clipboard.writeText(id); tell('项目 ID 已复制'); }
+    catch (error) { tell(error.message || '无法复制项目 ID'); }
+  };
   function saveLabel(text) { $('#save-status').textContent = text; }
   function changed() {
     if(state.project?.permission&&!['owner','editor','admin'].includes(state.project.permission.role)){saveLabel('只读画布 · 本地浏览调整不保存');return;}
@@ -99,6 +123,7 @@
     clearTimeout(state.polling);
     cancelBoxImport();
     state.project = null;
+    updateProjectUrl(null);
     updateElapsedClocks();
     $('#editor').hidden = true; $('#dashboard').hidden = false;
     state.projects = (await request('/api/projects')).projects;
@@ -123,6 +148,8 @@
       }
     }
     state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = [];spending.close();$('#spending-notice').textContent='';
+    updateProjectUrl(project.block_id);
+    copyProjectId.title = project.block_id;
     $('#dashboard').hidden = true; $('#editor').hidden = false; $('#project-title').textContent = project.body.title;
     saveLabel('已保存'); tell(modelError || state.modelError || ''); renderCanvas(); renderQueue(); window.dispatchEvent(new Event('director-project-opened')); await pollHistory();
   }
@@ -1205,7 +1232,23 @@
     changed, describeMedia, cardName, materials:()=>state.project ? commentMaterials() : [],
     save, openProject, refreshProject, busy:()=>!!(drag||wireDrag||boxImport||uploading||importing||window.directorComments?.busy()||[...(window.directorTimeline?.instances.values()||[])].some(i=>i.busy())), dirty:()=>state.version!==state.saved, currentProject:()=>state.project,
     async refreshModels(){const project=state.project;const data=await request(modelPath(project));if(state.project!==project)return;applyModels(data);if(data.model_error)tell(data.model_error);if(project)renderCanvas();},
-    async enter(user){state.user=user;document.body.classList.add('studio-active');$('#studio').hidden=false;$('#studio-account').textContent=user.login;try{const data=await request('/api/models');applyModels(data);if(!data.online&&!window.directorCloud)tell('ComfyUI 未连接，仅影响本地模型；云端模型可通过 service-inference 设置使用。');await dashboard();}catch(error){tell(error.message);}},
+    async enter(user) {
+      state.user = user;
+      document.body.classList.add('studio-active');
+      $('#studio').hidden = false;
+      $('#studio-account').textContent = user.login;
+      const id = projectInUrl();
+      try {
+        const data = await request('/api/models');
+        applyModels(data);
+        if (!data.online && !window.directorCloud) tell('ComfyUI 未连接，仅影响本地模型；云端模型可通过 service-inference 设置使用。');
+        if (id) {
+          try { await openProject(id); return; }
+          catch (error) { await dashboard(); tell(error.message); return; }
+        }
+        await dashboard();
+      } catch (error) { tell(error.message); }
+    },
     leave(){cancelBoxImport();clearTimeout(state.polling);clearTimeout(state.timer);state.user=null;state.project=null;updateElapsedClocks();state.version=state.saved=0;$('#studio').hidden=true;document.body.classList.remove('studio-active');}
   };
 })();
