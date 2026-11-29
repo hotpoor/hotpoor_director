@@ -6,6 +6,8 @@
   const date = v => new Date(v).toLocaleString('zh-CN', {hour12:false});
   const state = {user:null, projects:[], project:null, models:[], history:[], version:0, saved:0, saving:null, timer:null, base:null, conflict:false};
   const stoppingJobs = new Set();
+  const generationFeedback = new Map();
+  window.addEventListener('director-project-closed', () => generationFeedback.clear());
   let reorderAvailable=false, queueMoving=false, queueDrag=null;
   let elapsedTicker = null, wireDrag = null, keyboardPort = null;
   let dialogCovers = [], editing = false, uploading = false, importing = false, drag = null;
@@ -15,9 +17,14 @@
     if (body !== undefined) headers['X-XSRFToken'] = decodeURIComponent(document.cookie.split('; ').find(x => x.startsWith('_xsrf='))?.slice(6) || '');
     if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
     const response = await fetch(path, {method:body === undefined ? 'GET':'POST', headers, body:body === undefined ? undefined:body instanceof FormData ? body:JSON.stringify(body)});
-    const data = await response.json();
-    if (!response.ok) { const error = new Error(data.error || '请求失败'); error.status = response.status; throw error; }
-    return data;
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      const message = [data?.error, data?.detail].find(value => typeof value === 'string' && value.trim());
+      const error = new Error(message || `请求失败（HTTP ${response.status}）`);
+      error.status = response.status;
+      throw error;
+    }
+    return response.json();
   }
   function tell(text) { $('#studio-message').textContent = text; $('#studio-message').hidden = !text; }
   function projectInUrl() {
@@ -150,6 +157,7 @@
         modelError = error.message;
       }
     }
+    generationFeedback.clear();
     state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = []; reorderAvailable=false;spending.close();$('#spending-notice').textContent='';
     updateProjectUrl(project.block_id);
     copyProjectId.title = project.block_id;
@@ -428,6 +436,22 @@
     }
     return {...all,keys};
   }
+  function paintGenerationFeedback(cardId) {
+    const attempt = generationFeedback.get(cardId);
+    const el = $(`#canvas-world [data-card="${cardId}"]`);
+    const feedback = el?.querySelector('.card-feedback');
+    const button = el?.querySelector('.generate');
+    if (!attempt || !feedback || !button) return;
+    feedback.textContent = attempt.message;
+    feedback.classList.toggle('generation-error', attempt.failed);
+    if (attempt.pending && !button.hasAttribute('data-generation-pending')) {
+      button.dataset.generationPending = button.disabled ? 'disabled' : 'enabled';
+      button.disabled = true;
+    } else if (!attempt.pending && button.hasAttribute('data-generation-pending')) {
+      button.disabled = button.dataset.generationPending === 'disabled';
+      delete button.dataset.generationPending;
+    }
+  }
   function renderCard(card) {
     const el = document.querySelector(`[data-card="${card.id}"]`); if (!el) return;
     position(card,el);
@@ -466,6 +490,7 @@
     if(model?.provider==='service-inference')el.querySelector('.generation-settings').innerHTML=cloudFields(card,model,d);
     arrangeGenerationCard(card, el, model);
     renderResults(card);renderLibrary(card);if(model)updateSizeFeedback(card);
+    paintGenerationFeedback(card.id);
   }
   function arrangeGenerationCard(card,el,model){
     el.classList.add('generation-workbench');
@@ -992,12 +1017,37 @@
     if(button.dataset.removeRef!==undefined){draft(card).refs.splice(Number(button.dataset.removeRef),1);renderCard(card);changed();}
     if(button.classList.contains('reuse-params')){const h=state.history.find(h=>h.block_id===button.dataset.job);const source=h.body.model.startsWith('si:')?'cloud':'local';if(window.directorCloud&&source==='local'){tell('请在桌面端复用本地显卡参数');return;}card.model_source=source;card.model=h.body.model;card.mode=h.body.mode;card.drafts[card.mode]={...h.body.params,model:h.body.model,refs:[...h.body.refs],ref_info:h.body.ref_info||{}};renderCard(card);changed();}
     if(button.classList.contains('generate')){
+      if (generationFeedback.get(card.id)?.pending) return;
       if(!availableCardModel(card)){tell('请选择当前生成方式可用的模型');return;}
       const dimensionError=updateSizeFeedback(card);if(dimensionError){el.querySelector('.size-help').scrollIntoView({block:'center'});tell(dimensionError);return;}
-      button.disabled=true;const feedback=el.querySelector('.card-feedback');feedback.textContent='保存并提交…';
-      const projectId=state.project.block_id, outputStorage=window.directorCloud||$('#asset-import-mode').value==='cloud'?'cloud':'local';
-      try{await save();const row=await request(`/api/projects/${projectId}/generate`,{...structuredClone(draft(card)),card_id:card.id,credential_id:card.credential_id,mode:card.mode,request_id:uid(),output_storage:outputStorage});if(state.project?.block_id!==projectId)return;card.selected=row.block_id;changed();const exists=state.history.some(item=>item.block_id===row.block_id);applyHistory(exists?state.history:[row,...state.history],card);renderQueue();feedback.textContent=row.body.error||(row.body.provider==='service-inference'?`已使用 AK「${row.body.credential_name||'原有 Key'}」提交到云端；结果会自动保存到${row.body.output_storage==='cloud'?'云存储'+(row.body.storage_profile_name?'（'+row.body.storage_profile_name+'）':''):'本机'}。`:'已提交到本地 ComfyUI，结果会自动出现。');}
-      catch(error){feedback.textContent=error.message;}finally{button.disabled=false;}
+      const project=state.project;
+      const attempt={pending:true,failed:false,message:'保存并提交…'};
+      generationFeedback.set(card.id,attempt);
+      paintGenerationFeedback(card.id);
+      const outputStorage=window.directorCloud||$('#asset-import-mode').value==='cloud'?'cloud':'local';
+      try{
+        await save();
+        if(state.project!==project||!cardById(card.id))return;
+        const row=await request(`/api/projects/${project.block_id}/generate`,{...structuredClone(draft(card)),card_id:card.id,credential_id:card.credential_id,mode:card.mode,request_id:uid(),output_storage:outputStorage});
+        const currentCard=state.project===project&&cardById(card.id);
+        if(!currentCard)return;
+        currentCard.selected=row.block_id;
+        changed();
+        const exists=state.history.some(item=>item.block_id===row.block_id);
+        applyHistory(exists?state.history:[row,...state.history],currentCard);
+        renderQueue();
+        attempt.failed=!!row.body.error;
+        attempt.message=row.body.error||(row.body.provider==='service-inference'?`已使用 AK「${row.body.credential_name||'原有 Key'}」提交到云端；结果会自动保存到${row.body.output_storage==='cloud'?'云存储'+(row.body.storage_profile_name?'（'+row.body.storage_profile_name+'）':''):'本机'}。`:'已提交到本地 ComfyUI，结果会自动出现。');
+      }catch(error){
+        attempt.failed=true;
+        attempt.message=error.message||'提交生成失败';
+      }finally{
+        attempt.pending=false;
+        if(state.project===project)paintGenerationFeedback(card.id);
+      }
+      if(attempt.failed&&state.project===project&&cardById(card.id)){
+        await window.directorDialogs.alert(attempt.message,{title:'生成失败'});
+      }
     }
   });
   // Selection is transient; only the resulting connections are saved.

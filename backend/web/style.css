@@ -261,6 +261,7 @@ img[data-preview]{cursor:zoom-in}#image-preview{position:fixed;inset:0;width:100
 #studio .generation-size-link.size-invalid .generation-size-summary{color:#f3a49b}
 .generation-submit .card-feedback{grid-column:1/-1;margin:0;max-height:48px;overflow:auto;overscroll-behavior:contain}
 .generation-submit .card-feedback:empty{display:none}
+#studio .generation-error{color:#ffb4a9;font-weight:600;overflow-wrap:anywhere}
 .generation-editor::-webkit-scrollbar{width:12px;height:12px}
 .generation-editor::-webkit-scrollbar-track{background:#141414;border-radius:6px}
 .generation-editor::-webkit-scrollbar-thumb{background:#666;border:3px solid #141414;border-radius:6px}
