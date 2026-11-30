@@ -294,6 +294,23 @@ class CloudAssetHandler(PrivateHandler):
         self.finish({'id': identifier, 'url': '/api/assets/' + identifier, 'name': body['name'], 'mime': body['mime'], 'size': body['size']})
 
 
+class VideoPosterHandler(PrivateHandler):
+    async def get(self, asset_id):
+        from backend.video_posters import read_poster_record, serve_cloud_poster, serve_poster
+
+        row = await read_poster_record(self.projects, asset_id, self.owner, 'asset')
+        body = row['body']
+        filename = body.get('filename')
+        if not body.get('mime', '').startswith('video/'):
+            raise tornado.web.HTTPError(404)
+        if filename:
+            await serve_poster(self, 'media', filename)
+        elif body.get('remote_url'):
+            await serve_cloud_poster(self, body['remote_url'], self.owner)
+        else:
+            raise tornado.web.HTTPError(404)
+
+
 class AssetHandler(PrivateHandler):
     async def head(self, asset_id):
         await self.get(asset_id, include_body=False)
@@ -407,6 +424,7 @@ def workspace_routes():
         (r'/api/projects/([0-9a-f]{32})/editing', EditingHandler),
         (r'/api/live-editing/([0-9a-f]{32})', socket_class()),
         (r'/api/projects', ProjectsHandler), (r'/api/projects/([0-9a-f]{32})', ProjectHandler),
+        (r'/api/assets/([0-9a-f]{32})/poster', VideoPosterHandler),
         (r'/api/assets/cloud', CloudAssetHandler), (r'/api/assets', UploadHandler), (r'/api/assets/([0-9a-f]{32})', AssetHandler),
         (r'/api/generations/([0-9a-f]{32})/cancel', CancelGenerationHandler),
         (r'/api/generations/([0-9a-f]{32})/cost', InferenceCostHandler),

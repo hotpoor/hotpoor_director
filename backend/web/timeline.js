@@ -11,7 +11,20 @@
     for(let i=0;i<clips.length;i++){const c=clips[i];let row=0;for(let j=0;j<i;j++){const b=clips[j];if(c.start<b.start+b.duration&&b.start<c.start+c.duration)row=Math.max(row,rows.get(b.id)+1);}rows.set(c.id,row);max=Math.max(max,row);}
     return {rows,max};
   }
-  const core={startOf,activeClip,snap,layers};
+  function playbackUrl(media, publicShare=false){
+    // Older saved clips may contain the unsigned object URL for a private upload.
+    if(!publicShare&&media.source==='cloud'&&/^[0-9a-f]{32}$/.test(media.id)){
+      return '/api/storage/uploads/'+media.id+'/read';
+    }
+    return media.url;
+  }
+  function posterUrl(media){
+    const url=media.source==='output'&&/^[0-9a-f]{32}$/.test(media.id)&&Number.isInteger(media.index)
+      ? `/api/outputs/${media.id}/${media.index}`
+      : playbackUrl(media,window.directorPublicShare);
+    return window.directorVideo.posterForUrl(url);
+  }
+  const core={startOf,activeClip,snap,layers,playbackUrl};
   if(typeof module!=='undefined')module.exports=core;
   if(typeof document==='undefined')return;
   const global$=s=>document.querySelector(s), studio=window.directorStudio;
@@ -60,12 +73,23 @@
   function refreshAudio(){const el=global$('#tl-audio');el.innerHTML='<option value="auto">跟随播放轴</option><option value="none">全部静音</option><option value="all">全部混音</option>'+[...instances].map(([key,i])=>{const o=document.createElement('option');o.value=key;o.textContent=i.name();return o.outerHTML;}).join('');if(!instances.has(audioChoice)&&!['auto','none','all'].includes(audioChoice))audioChoice='auto';el.value=audioChoice;global$('#tl-pin-audio').innerHTML=el.innerHTML;global$('#tl-pin-audio').value=audioChoice;applyAudio();}
   function updateWall(){
     const limit=pinRows*pinCols,grid=global$('#tl-pin-grid');grid.style.gridTemplateColumns=`repeat(${pinCols},minmax(0,1fr))`;grid.style.gridTemplateRows=`repeat(${pinRows},minmax(0,1fr))`;global$('#tl-pin-count').textContent=`显示 ${Math.min(pinned.size,limit)}/${pinned.size} 路`;
-    let n=0;for(const [key,i] of instances){const shown=!wall.hidden&&pinned.has(key)&&n++<limit;if(shown)grid.append(i.monitor);else i.home.prepend(i.monitor);i.monitor.classList.toggle('tl-pinned',shown);i.pin.textContent=pinned.has(key)?'已 PIN':'PIN 预览';i.monitor.querySelector('.tl-monitor-name').textContent=i.name();}
+    let n=0,previous=null;
+    for(const [key,i] of instances){
+      const shown=!wall.hidden&&pinned.has(key)&&n++<limit;
+      const parent=shown?grid:i.home;
+      const before=shown?(previous?previous.nextSibling:grid.firstChild):parent.firstChild;
+      if(shown?i.monitor!==before:i.monitor.parentElement!==parent){
+        if(parent.moveBefore)parent.moveBefore(i.monitor,before);
+        else parent.insertBefore(i.monitor,before);
+      }
+      if(shown)previous=i.monitor;
+      i.monitor.classList.toggle('tl-pinned',shown);i.pin.textContent=pinned.has(key)?'已 PIN':'PIN 预览';i.monitor.querySelector('.tl-monitor-name').textContent=i.name();
+    }
     applyAudio();
   }
   function coordinate(action,key,n){
     if(!synchronized||coordinating)return false;coordinating=true;
-    const leader=instances.get(key);if(action==='play'){activeAudioKey=key;applyAudio();if(instances.size>1){wall.hidden=false;updateWall();}const time=n??leader.position();syncClock={time,at:performance.now()};for(const i of instances.values())i.stop();for(const i of instances.values())if(!i.panel.hidden){i.seek(time);i.play();}}
+    const leader=instances.get(key);if(action==='play'){activeAudioKey=key;applyAudio();if(instances.size>1){wall.hidden=false;updateWall();}const time=n??leader.resumePosition();syncClock={time,at:performance.now(),waiting:false};for(const i of instances.values())i.stop();for(const i of instances.values())if(!i.panel.hidden){i.seek(time);i.play();}}
     else if(action==='stop'){syncClock=null;for(const i of instances.values())i.stop();}
     else {syncClock=null;for(const i of instances.values()){i.stop();i.seek(n);}}
     coordinating=false;return true;
@@ -96,7 +120,7 @@
   const end=()=>Math.max(data().start,...data().clips.map(c=>c.start+c.duration),...data().subtitles.map(s=>startOf(s,data())+s.duration));
   function mutate(fn){if(!editable())return;if(key==='main')project().body.canvas.timeline ||= empty();fn(data());studio.changed();render();}
   const panel=document.createElement('section');panel.id=key==='main'?'timeline-panel':'timeline-panel-'+key;panel.className='timeline-panel';panel.dataset.editResource='timeline:'+key;panel.hidden=true;panel.setAttribute('aria-label','视频剪辑时间轴');
-  panel.innerHTML=`<div class="tl-toolbar"><strong>时间轴 <small>SEQUENCE / 01</small></strong><button id="tl-play" aria-label="播放时间轴">▶ 播放</button><output id="tl-time">0.00 s</output><button id="tl-home" class="quiet">回到开始线</button><button id="tl-set-start" class="quiet" data-edit>设为开始线</button><label>开始 <input id="tl-start" type="number" min="0" max="86400" step="0.01" data-edit> s</label><label><input id="tl-snap" type="checkbox" data-edit>磁吸</label><label>缩放 <input id="tl-zoom" type="range" min="4" max="240" step="1" aria-label="时间轴缩放"></label><button id="tl-close" class="quiet" aria-label="收起时间轴">✕</button></div><div class="tl-body"><div class="tl-monitor"><video id="tl-video" playsinline preload="metadata"></video><div id="tl-captions"></div><span id="tl-preview-empty">移动播放线预览</span></div><div class="tl-edit"><div class="tl-import"><select id="tl-source" aria-label="引入视频"></select><button id="tl-add" data-edit>＋ 接到末尾</button><button id="tl-subtitle" data-edit class="quiet">＋ 字幕</button><button id="tl-split" data-edit class="quiet" title="在播放线切分视频（Ctrl+B / ⌘B）" aria-keyshortcuts="Control+B Meta+B">切分片段</button></div><div id="tl-inspector"></div><p id="tl-notice" role="status">拖动片段移动，拖动两端裁剪 · 后放置片段覆盖重叠区 · Alt 暂停磁吸 · Ctrl/⌘ + 滚轮缩放</p></div></div><div id="tl-scroll" tabindex="0" aria-label="可横向滚动的时间轴"><div id="tl-tracks"><div id="tl-ruler"></div><div class="tl-lane tl-video-lane"><span>视频 / 后放置优先</span><div id="tl-clips"></div></div><div class="tl-lane tl-subtitle-lane"><span>字幕</span><div id="tl-subtitles"></div></div><div id="tl-origin" title="开始线：拖动设置播放起点"></div><div id="tl-playhead" title="播放线：拖动定位"></div></div></div>`;
+  panel.innerHTML=`<div class="tl-toolbar"><strong>时间轴 <small>SEQUENCE / 01</small></strong><button id="tl-play" aria-label="播放时间轴">▶ 播放</button><output id="tl-time">0.00 s</output><button id="tl-home" class="quiet">回到开始线</button><button id="tl-set-start" class="quiet" data-edit>设为开始线</button><label>开始 <input id="tl-start" type="number" min="0" max="86400" step="0.01" data-edit> s</label><label><input id="tl-snap" type="checkbox" data-edit>磁吸</label><label>缩放 <input id="tl-zoom" type="range" min="4" max="240" step="1" aria-label="时间轴缩放"></label><button id="tl-close" class="quiet" aria-label="收起时间轴">✕</button></div><div class="tl-body"><div class="tl-monitor"><video id="tl-video" playsinline preload="none"></video><div id="tl-captions"></div><span id="tl-preview-empty">移动播放线预览</span></div><div class="tl-edit"><div class="tl-import"><select id="tl-source" aria-label="引入视频"></select><button id="tl-add" data-edit>＋ 接到末尾</button><button id="tl-subtitle" data-edit class="quiet">＋ 字幕</button><button id="tl-split" data-edit class="quiet" title="在播放线切分视频（Ctrl+B / ⌘B）" aria-keyshortcuts="Control+B Meta+B">切分片段</button></div><div id="tl-inspector"></div><p id="tl-notice" role="status">拖动片段移动，拖动两端裁剪 · 后放置片段覆盖重叠区 · Alt 暂停磁吸 · Ctrl/⌘ + 滚轮缩放</p></div></div><div id="tl-scroll" tabindex="0" aria-label="可横向滚动的时间轴"><div id="tl-tracks"><div id="tl-ruler"></div><div class="tl-lane tl-video-lane"><span>视频 / 后放置优先</span><div id="tl-clips"></div></div><div class="tl-lane tl-subtitle-lane"><span>字幕</span><div id="tl-subtitles"></div></div><div id="tl-origin" title="开始线：拖动设置播放起点"></div><div id="tl-playhead" title="播放线：拖动定位"></div></div></div>`;
   panel.querySelectorAll('[id]').forEach(el=>{el.dataset.tl=el.id.slice(3);if(key!=='main')el.id=el.id.replace('tl-','tl-'+key+'-');});
   global$('#tl-sequences').append(panel);
   const pin=document.createElement('button');pin.className='quiet';pin.textContent='PIN 预览';panel.querySelector('.tl-toolbar').prepend(pin);
@@ -108,8 +132,22 @@
   const home=panel.querySelector('.tl-body'),monitor=panel.querySelector('.tl-monitor');
   const monitorName=document.createElement('b');monitorName.className='tl-monitor-name';monitor.prepend(monitorName);
   const audioStatus=document.createElement('span');audioStatus.className='tl-audio-status';monitor.append(audioStatus);
-  const video=$('#tl-video'),scroll=$('#tl-scroll');
-  function stop(){if(coordinate('stop',key))return;playing=false;cancelAnimationFrame(frame);video.pause();$('#tl-play').textContent='▶ 播放';}
+  const video=$('#tl-video'),scroll=$('#tl-scroll'),previewEmpty=$('#tl-preview-empty');
+  function stop(){
+    if(coordinate('stop',key))return;
+    playing=false;
+    cancelAnimationFrame(frame);
+    video.pause();
+    video.onloadedmetadata=null;
+    mediaId=null;
+    video.preload='none';
+    if(video.hasAttribute('src')){
+      video.removeAttribute('src');
+      video.load();
+    }
+    $('#tl-play').textContent='▶ 播放';
+    preview();
+  }
   function show(){panel.hidden=false;render();}
   function close(){const wasCoordinating=coordinating;coordinating=true;stop();coordinating=wasCoordinating;panel.hidden=true;pinned.delete(key);updateWall();}
   $('#tl-close').onclick=close;
@@ -169,7 +207,7 @@
     if(data().clips.length>=500)return notice('最多 500 个片段');
     adding=true;$('#tl-add').disabled=true;notice('正在读取视频真实时长…');
     const probe=document.createElement('video');probe.preload='metadata';
-    try{const duration=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('读取视频时长超时，请检查素材地址')),20000);probe.onloadedmetadata=()=>{clearTimeout(timer);Number.isFinite(probe.duration)&&probe.duration>=.04?resolve(probe.duration):reject(Error('视频没有可用时长'));};probe.onerror=()=>{clearTimeout(timer);reject(Error('无法读取视频，请检查格式或地址'));};probe.src=m.url;});
+    try{const duration=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('读取视频时长超时，请检查素材地址')),20000);probe.onloadedmetadata=()=>{clearTimeout(timer);Number.isFinite(probe.duration)&&probe.duration>=.04?resolve(probe.duration):reject(Error('视频没有可用时长'));};probe.onerror=()=>{clearTimeout(timer);reject(Error('无法读取视频，请检查格式或地址'));};probe.src=playbackUrl(m);});
       if(project()!==p||(key!=='main'&&data()!==sequence))return;
       mutate(t=>{const c={id:uid(),media:{...m},source_name:m.name,start:Math.max(t.start,...t.clips.map(c=>c.start+c.duration)),duration:m.review?.kind==='video'?Math.min(duration,m.review.end)-m.review.start:duration,in:m.review?.kind==='video'?m.review.start:0,source_duration:duration};if(c.duration<.04||c.in<0)throw Error('引用片段超出原视频范围');if(c.start+c.duration>86400)throw Error('时间轴最多 24 小时');t.clips.push(c);selected=c.id;position=c.start;});notice('已追加视频，可拖动调整位置或裁剪两端');
     }catch(e){if(project()===p)notice(e.message);}finally{probe.removeAttribute('src');probe.load();adding=false;if(project()===p)$('#tl-add').disabled=!editable();}
@@ -247,25 +285,56 @@
   function preview(force=false){
     const t=data(),c=activeClip(t,position);
     $('#tl-captions').textContent=t.subtitles.filter(s=>position>=startOf(s,t)&&position<startOf(s,t)+s.duration&&(s.mode!=='follow'||s.clip_id===c?.id)).map(s=>s.text).join('\n');
-    $('#tl-preview-empty').hidden=!!c;video.hidden=!c;
+    if(!playing||mediaId!==c?.id){
+      const poster=c&&posterUrl(c.media);
+      if(poster&&video.getAttribute('poster')!==poster)video.poster=poster;
+      if(!poster)video.removeAttribute('poster');
+      previewEmpty.textContent=c?'点击播放预览':'移动播放线定位片段';
+    }
+    const hasPreview=!!c&&(playing||video.hasAttribute('poster'));
+    previewEmpty.hidden=hasPreview;video.hidden=!hasPreview;
+    if(!playing)return;
     if(!c){video.pause();mediaId=null;return;}
     const time=c.in+position-c.start;
-    if(mediaId!==c.id){mediaId=c.id;video.src=c.media.url;video.onloadedmetadata=()=>preview(true);force=true;}
-    if(video.readyState>=1&&(force||Math.abs(video.currentTime-time)>.25))video.currentTime=time;
-    if(playing&&video.paused)video.play().catch(e=>{if(e.name!=='AbortError'&&playing){stop();notice('视频播放失败，请检查素材地址或编码');}});
+    const url=playbackUrl(c.media,window.directorPublicShare);
+    if(mediaId!==c.id||video.getAttribute('src')!==url){mediaId=c.id;video.src=url;video.onloadedmetadata=()=>preview(true);force=true;}
+    const offset=Math.abs(video.currentTime-time);
+    if(video.readyState>=1&&(force?offset>.01:!video.seeking&&offset>.25))video.currentTime=time;
+    if(playing&&video.paused&&!video.seeking&&video.readyState>=3&&(!synchronized||!syncClock?.waiting))video.play().catch(e=>{if(e.name!=='AbortError'&&playing){stop();notice('视频播放失败，请检查素材地址或编码');}});
   }
-  video.onerror=()=>{stop();notice('视频无法播放，请检查素材地址或浏览器支持的编码');};
+  const buffering=()=>!!activeClip(data(),position)&&(video.readyState<3||video.seeking);
+  const resumePosition=()=>position<data().start||position>=end()?data().start:position;
+  video.onerror=()=>{if(playing){stop();notice('视频无法播放，请检查素材地址或浏览器支持的编码');}};
   function play(){
     if(playing)return stop();if(!data().clips.length)return notice('先添加视频片段');
-    if(!coordinating&&(position<data().start||position>=end()))position=data().start;
+    if(!coordinating)position=resumePosition();
     if(!coordinating){activeAudioKey=key;applyAudio();}
     if(coordinate('play',key,position))return;
-    playing=true;$('#tl-play').textContent='Ⅱ 暂停';last=performance.now();preview(true);
-    const tick=now=>{if(!playing||!project()||panel.hidden||$('#editor').hidden)return stop();position=synchronized&&syncClock?syncClock.time+(now-syncClock.at)/1000:position+(now-last)/1000;last=now;const stopAt=synchronized?Math.max(...[...instances.values()].filter(i=>!i.panel.hidden).map(i=>i.end())):end();if(position>=stopAt){position=stopAt;stop();}heads();preview();if(playing)frame=requestAnimationFrame(tick);};
+    playing=true;video.preload='auto';$('#tl-play').textContent='Ⅱ 暂停';last=performance.now();preview(true);
+    const tick=now=>{
+      if(!playing||!project()||panel.hidden||$('#editor').hidden)return stop();
+      const clock=synchronized&&syncClock;
+      if(clock){
+        if(now>clock.at){
+          const waiting=[...instances.values()].some(i=>i.playing()&&i.buffering());
+          if(!waiting&&!clock.waiting)clock.time+=(now-clock.at)/1000;
+          clock.waiting=waiting;
+          clock.at=now;
+        }
+        position=clock.time;
+        if(clock.waiting)video.pause();
+      }else if(!buffering()){
+        position+=Math.max(0,now-last)/1000;
+      }
+      last=now;
+      const stopAt=clock?Math.max(...[...instances.values()].filter(i=>!i.panel.hidden).map(i=>i.end())):end();
+      if(position>=stopAt){position=stopAt;stop();}
+      heads();preview();if(playing)frame=requestAnimationFrame(tick);
+    };
     frame=requestAnimationFrame(tick);
   };
   $('#tl-play').onclick=play;
-  const instance={...core,key,panel,video,monitor,home,pin,audioStatus,name,data,render,show,seek,stop,play,end,editable,splitClip,busy:()=>!!drag,position:()=>position,playing:()=>playing,destroy(){coordinating=true;stop();coordinating=false;video.onloadedmetadata=null;video.onerror=null;video.removeAttribute('src');video.load();monitor.remove();panel.remove();}};
+  const instance={...core,key,panel,video,monitor,home,pin,audioStatus,name,data,render,show,seek,stop,play,end,buffering,resumePosition,editable,splitClip,busy:()=>!!drag,position:()=>position,playing:()=>playing,destroy(){coordinating=true;stop();coordinating=false;video.onerror=null;monitor.remove();panel.remove();}};
   instances.set(key,instance);return instance;
   }
   function rebuild(){

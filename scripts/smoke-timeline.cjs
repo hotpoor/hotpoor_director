@@ -74,6 +74,62 @@ with av.open(sys.argv[1],'w') as c:
       console.log('Command+B and Ctrl+B split the clip at the playhead and saved both edits.');
       return;
     }
+    if(process.argv.includes('--pin-buffering')){
+      const assetId=await js("directorStudio.currentProject().body.canvas.cards[0].asset_id");
+      await js("document.querySelector('.asset-card video')?.remove()");
+      const uploadId='a'.repeat(32);
+      const outputId='b'.repeat(32);
+      const readUrl=origin+'/api/storage/uploads/'+uploadId+'/read';
+      const assetUrl=origin+'/api/assets/'+assetId;
+      const cloudPoster=origin+'/api/storage/uploads/'+uploadId+'/poster';
+      const outputUrl=origin+'/api/outputs/'+outputId+'/0';
+      const outputPoster=outputUrl+'/poster';
+      let videoReads=0;
+      const posterReads=new Set();
+      win.webContents.session.webRequest.onBeforeRequest({urls:[readUrl,outputUrl,assetUrl,cloudPoster,outputPoster]},(details,done)=>{
+        if(details.url.endsWith('/poster')){posterReads.add(details.url);done({redirectURL:assetUrl+'/poster'});return;}
+        videoReads++;
+        if(details.url===readUrl)setTimeout(()=>done({redirectURL:assetUrl}),1200);
+        else if(details.url===outputUrl)done({redirectURL:assetUrl});
+        else done({});
+      });
+      await js(`(()=>{
+        const canvas=directorStudio.currentProject().body.canvas;
+        const clip={id:crypto.randomUUID(),start:0,in:0,duration:6,source_duration:6,
+          media:{source:'cloud',id:${JSON.stringify(uploadId)},url:'https://example.invalid/unsigned.mp4',mime:'video/mp4',name:'Private'}};
+        const output={...clip,id:crypto.randomUUID(),media:{source:'output',id:${JSON.stringify(outputId)},index:0,url:'/api/outputs/'+${JSON.stringify(outputId)}+'/0',name:'Generated'}};
+        canvas.timeline={version:1,start:0,zoom:60,snap:true,clips:[clip],subtitles:[]};
+        canvas.timelines=[{...canvas.timeline,id:'second',clips:[output]}];
+        window.dispatchEvent(new Event('director-project-opened'));
+      })()`);
+      const posterOnly="([...directorTimeline.instances.values()].every(i=>i.video.poster.endsWith('/poster')&&!i.video.hasAttribute('src')&&i.video.preload==='none'))";
+      if(!await js(posterOnly))throw Error('Hidden timelines did not initialize with posters only');
+      await js(`(()=>{
+        directorTimeline.show();
+        directorTimeline.seek(2);
+        document.querySelector('#tl-compare').click();
+      })()`);
+      const jpeg=await js(`(async()=>{const response=await fetch(${JSON.stringify(assetUrl+'/poster')});return response.ok&&response.headers.get('Content-Type')==='image/jpeg';})()`);
+      if(!jpeg)throw Error('Poster endpoint did not return JPEG');
+      if(posterReads.size!==2||videoReads||!await js(posterOnly))throw Error('Opening, seeking or pinning loaded video before playback');
+      await js("directorTimeline.seek(0);document.querySelector('#tl-pin-play').click()");
+      await new Promise(r=>setTimeout(r,350));
+      if(!videoReads||!await js("[...directorTimeline.instances.values()].every(i=>i.playing()&&i.position()<.1&&i.video.paused)"))throw Error('PIN did not load on play or advanced during private video buffering');
+      await wait("[...directorTimeline.instances.values()].every(i=>i.playing()&&i.position()>.25&&!i.video.paused&&i.video.currentTime>.15)");
+      await js("window.pinMoves=0;new MutationObserver(records=>{pinMoves+=records.length}).observe(document.querySelector('#tl-pin-grid'),{childList:true});document.querySelector('#tl-pin-cols').dispatchEvent(new Event('change'))");
+      await wait("[...directorTimeline.instances.values()].every(i=>i.position()>.6&&!i.video.paused)");
+      if(await js('pinMoves'))throw Error('PIN refresh detached playing videos');
+      await js("document.querySelector('#tl-pin-close').click();document.querySelector('#tl-compare').click()");
+      await wait("[...directorTimeline.instances.values()].every(i=>i.position()>.9&&!i.video.paused)");
+      await js("directorTimeline.seek(6);document.querySelector('#tl-pin-play').click()");
+      await wait("[...directorTimeline.instances.values()].every(i=>i.playing()&&i.position()>.15&&i.position()<1&&!i.video.paused)");
+      await js("document.querySelector('#tl-pin-play').click();directorTimeline.seek(3)");
+      const readsOnPause=videoReads;
+      await new Promise(r=>setTimeout(r,350));
+      if(!await js(posterOnly)||videoReads!==readsOnPause)throw Error('Pausing or seeking after pause requested video');
+      console.log('Timeline posters before play and after pause, PIN buffering, synchronized playback and replay passed.');
+      return;
+    }
     async function rename(value){
       await js("document.querySelector('.rename-card').click()");
       await wait("!!document.querySelector('.director-message-dialog[open]')");
