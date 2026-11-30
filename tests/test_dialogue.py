@@ -9,6 +9,96 @@ def test_language_inventory_excludes_media_and_unknown_capabilities():
     assert language_models(items) == items[:1]
 
 
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/responses'])
+def test_canvas_media_action_has_a_fixed_schema_and_keeps_the_literal_prompt(path):
+    import json
+    from backend.canvas_generation import generation_plan, plan_context
+
+    standard = 'si:dola-seedream-5-5-261028'
+    ep = standard + '-ep'
+    latest = 'output:' + 'a'*32 + ':0'
+    selection = {'models': [standard, ep], 'selected_model': standard, 'latest_image': latest}
+    assert plan_context(selection, '怎么用 Seedream 生成一张图？') is None
+    question = f'帮我用{ep}生成一张基于刚才图片的变化。\n提示词：  白色兔子睡衣。  '
+    context = plan_context(selection, question)
+    payload = request_body('text-model', [], path, generation=context)
+    tool = payload['tools'][0]
+    assert tool.get('function', tool)['parameters']['properties']['model']['enum'] == [ep]
+    args = {'model': ep, 'prompts': ['模型修改的内容'], 'references': []}
+
+    def result(arguments):
+        call = {'name': 'generate_media', 'arguments': json.dumps(arguments)}
+        return ({'output': [{'type': 'function_call', **call}]} if path == '/v1/responses'
+                else {'choices': [{'message': {'tool_calls': [{'type': 'function', 'function': call}]}}]})
+
+    assert generation_plan(result(args), path, context) == {
+        'model': ep, 'prompt': '  白色兔子睡衣。  ', 'references': [latest]}
+    with pytest.raises(ProviderError):
+        generation_plan(result({**args, 'model': standard}), path, context)
+    with pytest.raises(ProviderError):
+        generation_plan(result({**args, 'references': ['https://example.invalid/file']}), path, context)
+
+
+@pytest.mark.parametrize('question', [
+    '按 01–08 的顺序直接生成八张独立的 2:3 竖版角色卡，不要拼图。',
+    '按 01–08 的顺序直接生成独立角色卡。',
+    '按 01–08 的顺序各生成一张角色卡。',
+    '生成 8 张独立图片。',
+])
+def test_canvas_media_action_preserves_image_order_and_rejects_partial_plans(question):
+    import json
+    from backend.canvas_generation import generation_plan, plan_context
+
+    image, video = 'si:image-model', 'si:video-model'
+    selection = {'models': [image, video], 'model_types': {'image': [image], 'video': [video]},
+                 'preferred_models': {'image': image, 'video': video}}
+    context = plan_context(selection, question)
+    prompts = [f'{index:02d} · 独立 2:3 竖版角色卡' for index in range(1, 9)]
+
+    def output(items, model='preferred_image'):
+        return {'output': [{'type': 'function_call', 'name': 'generate_media', 'arguments': json.dumps({
+            'model': model, 'prompts': items, 'references': []})}]}
+
+    assert generation_plan(output(prompts), '/v1/responses', context) == {
+        'model': image, 'references': [], 'images': [{'prompt': prompt} for prompt in prompts]}
+    with pytest.raises(ProviderError, match='要求生成 8 张图'):
+        generation_plan(output(prompts[:1]), '/v1/responses', context)
+    with pytest.raises(ProviderError, match='提示词需为'):
+        generation_plan(output([*prompts[:7], ' ']), '/v1/responses', context)
+    with pytest.raises(ProviderError, match='视频生成'):
+        generation_plan(output(prompts, 'preferred_video'), '/v1/responses', context)
+    assert plan_context(selection, '帮我写用于生成八张独立角色卡的 JSON 指令') is None
+
+
+def test_canvas_image_and_video_preferences_resolve_independently():
+    from backend.canvas_generation import generation_plan, plan_context
+
+    image, alternate, video = 'si:image-default', 'si:image-alternate', 'si:video-default'
+    config = {'models': [image, alternate, video], 'model_types': {'image': [image, alternate], 'video': [video]},
+              'preferred_models': {'image': image, 'video': video}}
+
+    def result(model):
+        return {'output': [{'type': 'function_call', 'name': 'generate_media',
+                            'arguments': f'{{"model":"{model}","prompt":"兔子","references":[]}}'}]}
+
+    context = plan_context(config, '生成一段兔子视频')
+    assert context['models'] == ['preferred_image', 'preferred_video']
+    assert generation_plan(result('preferred_video'), '/v1/responses', context)['model'] == video
+    assert generation_plan(result('preferred_image'), '/v1/responses', context)['model'] == image
+    with pytest.raises(ProviderError):
+        generation_plan(result(alternate), '/v1/responses', context)
+
+    context = plan_context(config, '按 01–08 的顺序生成一段视频。')
+    assert generation_plan(result('preferred_video'), '/v1/responses', context)['model'] == video
+
+    context = plan_context({**config, 'requested_model': alternate}, '帮我用 Image Alternate 生成一张兔子图')
+    assert context['models'] == [alternate]
+    assert generation_plan(result(alternate), '/v1/responses', context)['model'] == alternate
+
+    with pytest.raises(HTTPError):
+        plan_context({**config, 'preferred_models': {'image': video, 'video': image}}, '生成一段兔子视频')
+
+
 def test_endpoint_and_payload_never_send_incompatible_tools():
     messages = [{'role': 'user', 'content': 'hello'}]
     assert endpoint('gpt-6-astra') == '/v1/responses'

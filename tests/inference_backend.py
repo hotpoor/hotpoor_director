@@ -32,9 +32,59 @@ async def fake_api(key,path,data=None):
         raise AssertionError('Unexpected management mock route')
     if key not in (fake_key,'second-ui-key-not-real'):raise inference.ProviderError('API Key 无效',401)
     if path=='/v1/models':
-        return {'data':[{'id':m['remote_model'],'type':m['type']} for m in inference.BY_ID.values() if key==fake_key or m['type']=='video']}
+        language = 'fixture-canvas-chat' if key == 'second-ui-key-not-real' else 'gpt-6-fixture-canvas'
+        return {'data':[{'id': language, 'type': 'llm', 'context_length': 8192},
+                        *[{'id':m['remote_model'],'type':m['type']} for m in inference.BY_ID.values() if key==fake_key or m['type']=='video']]}
+    if path == '/v1/responses' and data['input'][-1]['content'].startswith('用 gpt-6-fixture-canvas'):
+        assert key == fake_key and data['model'] == 'gpt-6-fixture-canvas' and 'tools' not in data
+        return {'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': '已使用指定的 LLM'}]}]}
+    if path == '/v1/responses' and data['input'][-1]['content'].startswith('按 01–08 的顺序直接生成八张独立的'):
+        assert key == fake_key
+        function = data['tools'][0]
+        assert function['name'] == 'generate_media' and 'prompts' in function['parameters']['required']
+        arguments = {'model': 'preferred_image', 'references': [], 'prompts': [
+            f'批量测试 {index:02d} · 独立 2:3 竖版角色卡' for index in range(1, 9)]}
+        return {'status': 'completed', 'output': [
+            {'type': 'function_call', 'name': 'generate_media', 'arguments': json.dumps(arguments)}]}
+    if path == '/v1/chat/completions':
+        assert key == 'second-ui-key-not-real' and data['model'] == 'fixture-canvas-chat'
+        messages = data['messages']
+        question = messages[-1]['content']
+        if question.startswith(('帮我用 Seedream 5.5 EP', '生成一张兔子测试图', '生成一段兔子测试视频',
+                                '帮我用 dreamina-seedance-2-0-260128-max')):
+            function = data['tools'][0]['function']
+            assert function['name'] == 'generate_media' and len(data['tools']) == 1
+            options = function['parameters']['properties']['model']['enum']
+            references = []
+            if question.startswith('帮我用 Seedream 5.5 EP'):
+                model = 'si:dola-seedream-5-5-261028-ep'
+                assert options == [model]
+                references = ['latest_image']
+            elif question.startswith('帮我用 dreamina-'):
+                model = 'si:dreamina-seedance-2-0-260128-max'
+                assert options == [model]
+            else:
+                assert options == ['preferred_image', 'preferred_video']
+                model = 'preferred_video' if '视频' in question else 'preferred_image'
+            arguments = {'model': model, 'prompts': [question if not references else '不要采用模型改写的提示词'],
+                         'references': references}
+            return {'choices': [{'finish_reason': 'tool_calls', 'message': {'tool_calls': [
+                {'type': 'function', 'function': {'name': 'generate_media', 'arguments': json.dumps(arguments)}}]}}]}
+        assert 'tools' not in data
+        if messages[-1]['content'].endswith('读取项目资料'):
+            assert '资料正文改版' in messages[-1]['content']
+            return {'choices': [{'message': {'content': '**使用了文档**\n\n<img src="https://example.invalid/pixel">'}}]}
+        assert '资料正文改版' not in json.dumps(messages, ensure_ascii=False)
+        assert len(messages) == 3
+        return {'choices': [{'message': {'content': '  继续生成\n保留原始换行  '}}]}
     if data is None and path.startswith('/v2/video/tasks?'):return {'tasks':[]}
     if path=='/v1/images/generations':
+        if data.get('prompt') == '  直接生成\n原始提示词  ':
+            await asyncio.sleep(2)
+        if data.get('model') == 'dola-seedream-5-5-261028-ep' and data.get('prompt', '').strip().startswith('保持上一张的构图'):
+            assert key == fake_key and data['prompt'] == '  保持上一张的构图，换成白兔睡衣。  '
+            assert data['image'] == ['https://fixture.example/dialogue-latest-image.png']
         return {'data':[{'b64_json':base64.b64encode((Path(__file__).resolve().parent.parent/'assets/icon.png').read_bytes()).decode(),'output_format':'png'}]*data.get('sequential_image_generation_options',{}).get('max_images',1), 'usage':{'generated_images':1,'total_tokens':16}}
     if path=='/omni-video/kling-4.0-cn' and data is not None:
         if key!='second-ui-key-not-real':

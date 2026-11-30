@@ -60,6 +60,8 @@ def validate_project(data):
             raise ValueError('卡片名称最多 160 个字符')
         if card.get('type') not in ('image', 'video', 'asset', 'chat') or card.get('mode') not in (('chat',) if card.get('type') == 'chat' else ('media',) if card.get('type') == 'asset' else ('text', 'image', 'reference','edit','series')):
             raise ValueError('卡片模式不正确')
+        if 'generation_chat' in card and (not isinstance(card['generation_chat'], bool) or card['type'] not in ('image', 'video')):
+            raise ValueError('生成聊天卡片格式不正确')
         if card['type'] == 'chat' and (not isinstance(card.get('chat_id'), str) or not ID.fullmatch(card['chat_id'])):
             raise ValueError('评论区 ID 不正确')
         if card['type'] == 'chat' and (not isinstance(card.get('name', ''), str) or len(card.get('name', '')) > 160):
@@ -375,8 +377,9 @@ def workspace_routes():
     from backend.canvas_resources import CanvasResourcesHandler
     from backend.wechat import WechatConversationsHandler, WechatConversationHandler, WechatPreviewHandler, WechatExportHandler
     from backend.dialogue_files import DialogueUploadHandler, DialogueFileHandler
-    from backend.dialogue import (DialogueModelsHandler, DialoguesHandler, DialogueHandler,
+    from backend.dialogue import (CanvasDialogueHandler, DialogueModelsHandler, DialoguesHandler, DialogueHandler,
                                   DialogueCategoriesHandler, DialogueCategoryHandler)
+    from backend.canvas_documents import CanvasDocumentsHandler, CanvasDocumentHandler
     from backend.editing import handler_class, socket_class
     EditingHandler = handler_class()
     from backend.management import ManagementSettingsHandler, ManagementTestHandler, ManagementReportHandler
@@ -397,6 +400,9 @@ def workspace_routes():
         (r'/api/dialogue/conversations/([0-9a-f]{32})/files', DialogueUploadHandler),
         (r'/api/dialogue/files/([0-9a-f]{32})', DialogueFileHandler),
         (r'/api/dialogue/models', DialogueModelsHandler),
+        (r'/api/dialogue/canvas/([0-9a-f]{32})', CanvasDialogueHandler),
+        (r'/api/dialogue/canvas/([0-9a-f]{32})/documents', CanvasDocumentsHandler),
+        (r'/api/dialogue/canvas/([0-9a-f]{32})/documents/([0-9a-f]{32})', CanvasDocumentHandler),
         (r'/api/dialogue/categories', DialogueCategoriesHandler),
         (r'/api/dialogue/categories/([0-9a-f]{32})', DialogueCategoryHandler),
         (r'/api/dialogue/conversations', DialoguesHandler),

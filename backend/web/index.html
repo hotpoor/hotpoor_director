@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101010">
   <title>Hotpoor Director · 导演工作站</title>
-  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=20261129-generation-feedback">
+  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=20261130-chat-models">
   <link rel="stylesheet" href="/static/dialogs.css">
   <link rel="stylesheet" href="/static/timeline.css">
   <link rel="stylesheet" href="/static/album.css">
@@ -40,8 +40,88 @@
       <div id="project-list" class="project-grid"></div>
     </section>
     <section id="editor" hidden>
-      <div class="canvas-toolbar"><button id="back-dashboard" class="quiet">← 项目列表</button><div class="canvas-title"><strong id="project-title"></strong><span id="save-status" role="status">已保存</span></div><button id="edit-project" class="quiet">项目设置</button><select id="asset-import-mode" aria-label="素材与云端生成结果保存方式" title="同时决定新素材与云端生成结果保存到本机或云存储"><option value="local">添加到本机</option><option value="cloud">直传云存储</option></select><button id="open-speech" class="quiet">＋ 独立配音</button><button id="add-assets" class="quiet">＋ 导入素材</button><input id="asset-upload" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/webm,.m4a,.opus" multiple hidden><button id="add-image">＋ 图片卡片</button><button id="add-video">＋ 视频卡片</button><button id="add-chat" class="quiet">＋ 评论区</button><button id="toggle-queue" class="quiet" aria-expanded="false" aria-controls="queue-panel">队列 <span id="queue-count">0</span></button></div>
+      <div class="canvas-toolbar"><button id="back-dashboard" class="quiet">← 项目列表</button><div class="canvas-title"><strong id="project-title"></strong><span id="save-status" role="status">已保存</span></div><button id="edit-project" class="quiet">项目设置</button><select id="asset-import-mode" aria-label="素材与云端生成结果保存方式" title="同时决定新素材与云端生成结果保存到本机或云存储"><option value="local">添加到本机</option><option value="cloud">直传云存储</option></select><button id="open-speech" class="quiet">＋ 独立配音</button><button id="add-assets" class="quiet">＋ 导入素材</button><input id="asset-upload" type="file" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/mpeg,audio/wav,audio/ogg,audio/mp4,audio/webm,.m4a,.opus" multiple hidden><button id="add-image">＋ 图片卡片</button><button id="add-video">＋ 视频卡片</button><button id="add-chat" class="quiet">＋ 评论区</button><button id="toggle-generation-chat" class="quiet" aria-expanded="false" aria-controls="generation-chat">生成聊天</button><button id="toggle-queue" class="quiet" aria-expanded="false" aria-controls="queue-panel">队列 <span id="queue-count">0</span></button></div>
       <div class="canvas-region"><div id="canvas" tabindex="0" aria-label="无限画布：双指移动平移，双指捏合缩放，也可拖动空白处平移"><div id="canvas-world"></div><div id="canvas-empty">一张卡片，开启一个镜头。<br><small>添加生成卡片，或导入图片、视频、音频素材。支持拖入与 Ctrl+V 粘贴。</small></div></div>
+      <aside id="generation-chat" aria-labelledby="generation-chat-heading" hidden>
+        <header><h2 id="generation-chat-heading">生成聊天</h2><button id="close-generation-chat" type="button" class="quiet" aria-label="收起生成聊天">✕</button></header>
+        <nav id="canvas-chat-modes" aria-label="生成聊天功能">
+          <button type="button" class="quiet" data-canvas-chat-mode="dialogue" aria-pressed="true">对话</button>
+          <button type="button" class="quiet" data-canvas-chat-mode="generation" aria-pressed="false">生成</button>
+          <button type="button" class="quiet" data-canvas-chat-mode="documents" aria-pressed="false">文档</button>
+        </nav>
+        <div id="generation-chat-history" role="region" aria-label="对话与生成记录" tabindex="0"></div>
+        <form id="canvas-dialogue-form" class="canvas-composer" hidden>
+          <div class="canvas-composer-box">
+            <textarea id="canvas-dialogue-question" aria-label="消息" rows="2" maxlength="20000" required placeholder="输入消息，或直接说明想生成什么…"></textarea>
+            <div class="canvas-composer-toolbar">
+              <details name="canvas-dialogue-tools" class="canvas-composer-tool" id="canvas-dialogue-documents">
+                <summary aria-label="本轮引用文档" title="本轮引用文档">＋ 引用<span id="canvas-dialogue-reference-count" hidden></span></summary>
+                <div class="canvas-composer-popover" id="canvas-dialogue-document-choices"></div>
+              </details>
+              <details name="canvas-dialogue-tools" class="canvas-composer-tool canvas-preferred-model" id="canvas-dialogue-model-picker">
+                <summary aria-label="选择 LLM 和应用 AK"><span>LLM</span><strong id="canvas-dialogue-model-label">选择模型</strong><span aria-hidden="true">⌄</span></summary>
+                <div class="canvas-composer-popover">
+                  <label>应用 AK<select id="canvas-dialogue-key"></select></label>
+                  <label>对话模型<select id="canvas-dialogue-model"></select></label>
+                  <button id="canvas-dialogue-refresh" type="button" class="quiet">刷新模型</button>
+                </div>
+              </details>
+              <details name="canvas-dialogue-tools" class="canvas-composer-tool canvas-preferred-model" id="canvas-dialogue-image-picker">
+                <summary aria-label="选择优选生图模型"><span>生图</span><strong id="canvas-dialogue-image-label">未配置</strong><span aria-hidden="true">⌄</span></summary>
+                <div class="canvas-composer-popover">
+                  <label>优选生图模型<select id="canvas-dialogue-image-model"></select></label>
+                </div>
+              </details>
+              <details name="canvas-dialogue-tools" class="canvas-composer-tool canvas-preferred-model" id="canvas-dialogue-video-picker">
+                <summary aria-label="选择优选视频模型"><span>视频</span><strong id="canvas-dialogue-video-label">未配置</strong><span aria-hidden="true">⌄</span></summary>
+                <div class="canvas-composer-popover">
+                  <label>优选视频模型<select id="canvas-dialogue-video-model"></select></label>
+                </div>
+              </details>
+              <details name="canvas-dialogue-tools" class="canvas-composer-tool" id="canvas-dialogue-settings">
+                <summary aria-label="对话设置" title="对话设置"><span aria-hidden="true">⋯</span></summary>
+                <div class="canvas-composer-popover">
+                  <label>每包轮次<input id="canvas-dialogue-pack-size" type="number" min="1" max="100" value="50"></label>
+                  <button id="canvas-dialogue-save-settings" type="button" class="quiet">保存分包设置</button>
+                </div>
+              </details>
+              <button id="canvas-dialogue-send" class="canvas-compose-send" type="submit" title="发送消息 · Ctrl / ⌘ + Enter" aria-label="发送消息" aria-keyshortcuts="Control+Enter Meta+Enter"><span aria-hidden="true">↑</span></button>
+            </div>
+          </div>
+          <p id="canvas-dialogue-status" class="canvas-composer-status" role="status"></p>
+          <button id="canvas-dialogue-recover" type="button" class="quiet" hidden>结束中断轮次</button>
+        </form>
+        <form id="generation-chat-form" class="canvas-composer" hidden>
+          <div class="canvas-composer-box">
+            <div id="generation-chat-references"></div>
+            <textarea id="generation-chat-prompt" aria-label="生成指令" rows="2" maxlength="12000" required placeholder="描述要生成的画面，或拖入画布素材…"></textarea>
+            <div class="canvas-composer-toolbar">
+              <details name="canvas-generation-tools" class="canvas-composer-tool" id="generation-chat-picker">
+                <summary aria-label="从画布选素材" title="从画布选素材">＋ 素材</summary>
+                <div class="canvas-composer-popover" id="generation-chat-materials"></div>
+              </details>
+              <details name="canvas-generation-tools" class="canvas-composer-tool canvas-model-tool" id="generation-chat-model-picker">
+                <summary aria-label="选择生成模型"><span id="generation-chat-model-label">选择模型</span><span aria-hidden="true">⌄</span></summary>
+                <div class="canvas-composer-popover">
+                  <label>生成方式<select id="generation-chat-source"><option value="local">本地显卡</option><option value="cloud">云端 Inference</option></select></label>
+                  <label>生成模型<select id="generation-chat-model" required></select></label>
+                </div>
+              </details>
+              <button class="canvas-compose-send" type="submit" title="发送生成" aria-label="发送生成" aria-keyshortcuts="Control+Enter Meta+Enter"><span aria-hidden="true">↑</span></button>
+            </div>
+          </div>
+          <p id="generation-chat-status" class="canvas-composer-status" role="status"></p>
+        </form>
+        <section id="canvas-documents" aria-label="项目文档" hidden>
+          <div class="generation-chat-actions"><label>项目文档<select id="canvas-document-list"></select></label><button id="canvas-document-new" type="button" class="quiet">新建文档</button></div>
+          <form id="canvas-document-form" class="canvas-chat-form" hidden>
+            <label>标题<input id="canvas-document-title" maxlength="160" required></label>
+            <label>正文 <span>（支持 Markdown 源文）</span><textarea id="canvas-document-content" maxlength="120000"></textarea></label>
+            <div class="generation-chat-actions"><button id="canvas-document-use" type="button" class="quiet">用作提示词</button><button type="submit">保存文档</button></div>
+          </form>
+          <p id="canvas-document-status" role="status"></p>
+        </section>
+      </aside>
       <aside id="queue-panel" aria-label="当前画布队列" hidden><header><div><strong>任务队列</strong><small>当前画布</small></div><button id="close-queue" class="quiet" aria-label="收起队列">✕</button></header><div class="queue-tabs" role="tablist" aria-label="队列类型"><button id="queue-generation-tab" role="tab" aria-selected="true" aria-controls="queue-generation-panel">生成队列</button><button id="queue-sync-tab" role="tab" aria-selected="false" aria-controls="queue-sync-panel" tabindex="-1">同步进度</button></div><section id="queue-generation-panel" role="tabpanel" aria-labelledby="queue-generation-tab"><p id="queue-notice"></p><div id="queue-items"></div></section><section id="queue-sync-panel" role="tabpanel" aria-labelledby="queue-sync-tab" hidden><p class="sync-queue-help">查看各云端的同步状态、失败原因和最近成功时间。</p><div id="sync-queue-items"></div></section></aside></div>
       <div class="canvas-bottom"><span>双指移动平移 · 双指捏合缩放 · Ctrl+滚轮缩放 · 拖动卡片标题移动 · 四边四角缩放</span><button id="box-import" type="button" class="quiet" aria-pressed="false" aria-keyshortcuts="B" title="B：框选来源卡片，再点击目标卡片；Esc 取消">框选引入 · B</button><button id="export-draft" class="quiet">导出 JSON</button><label class="zoom-sensitivity-control" for="zoom-sensitivity" title="调整双指捏合与 Ctrl+滚轮的缩放速度，自动保存在当前浏览器">缩放灵敏度<select id="zoom-sensitivity"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="6" selected>6×（默认）</option><option value="8">8×</option><option value="12">12×</option><option value="20">20×</option></select></label><button id="zoom-out" class="quiet">−</button><button id="zoom-reset" class="quiet">100%</button><button id="zoom-in" class="quiet">＋</button><button id="fit-cards" class="quiet">适配</button></div>
     </section>
@@ -61,7 +141,8 @@
   <script src="/static/comments.js"></script>
   <script src="/static/dialogs.js"></script>
   <script src="/static/live-merge.js"></script>
-  <script src="/static/studio.js?v=20261129-generation-feedback"></script>
+  <script src="/static/canvas-dialogue.js?v=20261130-multi-image"></script>
+  <script src="/static/studio.js?v=20261130-multi-image"></script>
   <script src="/static/speech.js"></script>
   <script src="/static/timeline.js?v=20261130-timeline-poster"></script>
   <script src="/static/album.js"></script>

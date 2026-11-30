@@ -212,3 +212,41 @@ def test_repeated_compaction_includes_old_summary_and_new_records(monkeypatch):
         pool.rows['conversation']['body']['context_summary'] = {'text': 'ignored', 'through_id': 'old'}
         assert await dialogue.recent_turns(pool, pool.rows['conversation']['body'], 'owner', 'conversation') == []
     asyncio.run(run())
+
+
+def test_canvas_context_uses_model_metadata_and_preserves_current_input():
+    assert context.input_budget({'id': 'small', 'context_length': 4096}, {}) == 3072
+    assert context.input_budget({'id': 'large', 'context_window': 32000, 'max_input_tokens': 20000}, {}) == 20000
+    assert context.input_budget({'id': 'small'}, {'dialogue_model_input_tokens': {'small': 4096}}) == 4096
+    messages = [{'role': 'user', 'content': '文' * 3000}]
+    assert context.needs_summary(messages, 3072)
+    assert not context.needs_summary(messages, 20000)
+
+
+def test_canvas_provider_overflow_summarizes_and_retries_once(monkeypatch):
+    async def run():
+        pool = MemoryPool()
+        seen = []
+        current = {'role': 'user', 'content': '本次提示词\n  保留格式'}
+
+        async def api(key, path, payload):
+            messages = payload['messages']
+            seen.append(messages)
+            if len(seen) == 1:
+                raise dialogue.inference.ContextLengthExceeded('上下文过长', 400)
+            if messages[0]['role'] == 'system':
+                assert context.estimated_tokens(messages) < 1024
+                return response('历史内容', path)
+            assert messages[-1] == current
+            return response('继续工作', path)
+
+        monkeypatch.setattr(dialogue.inference, 'api', api)
+        messages = [{'role': 'assistant', 'content': 'x'*1200}, current]
+        await dialogue.complete(pool, 'owner', 'conversation', 'pack', 'new', 'key', 'small', messages,
+                                '/v1/chat/completions', summary_through='old', input_tokens=4096)
+        turn = pool.rows['pack']['body']['turns'][-1]
+        summary_id = pool.rows['conversation']['body']['context_summary']['entity_id']
+        assert pool.rows[summary_id]['body']['kind'] == 'dialogue_summary'
+        assert turn['status'] == 'completed'
+        assert len([messages for messages in seen if messages[0]['role'] != 'system']) == 2
+    asyncio.run(run())

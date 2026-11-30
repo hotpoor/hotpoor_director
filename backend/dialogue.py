@@ -4,6 +4,7 @@ import json
 import re
 import time
 import uuid
+from uuid import NAMESPACE_URL, uuid5
 
 from psycopg.types.json import Jsonb
 from tornado.web import HTTPError
@@ -11,6 +12,7 @@ from tornado.web import HTTPError
 from backend.workspace import PrivateHandler, owned, ID
 from backend import inference
 from backend import dialogue_context
+from backend import canvas_generation
 from backend import wiki
 from backend.dialogue_files import attachment_ids, file_for, public_file, prepare_messages
 
@@ -41,7 +43,7 @@ def command_tool(allowed_paths=None):
                                'required': ['argv', 'cwd', 'reason']}, 'strict': True}
 
 
-def request_body(model, messages, path, agent=False, previous_response_id=None, allowed_paths=None):
+def request_body(model, messages, path, agent=False, previous_response_id=None, allowed_paths=None, generation=None):
     body = {'model': model, 'input' if path == '/v1/responses' else 'messages': messages, 'stream': False}
     if agent:
         if path != '/v1/responses':
@@ -50,6 +52,8 @@ def request_body(model, messages, path, agent=False, previous_response_id=None, 
                     include=['reasoning.encrypted_content'])
         if previous_response_id:
             body['previous_response_id'] = previous_response_id
+    elif generation:
+        body.update(tools=[canvas_generation.request_tool(generation, path)], tool_choice='auto')
     return body
 
 
@@ -119,6 +123,8 @@ def history(turns):
             parts.append('代理执行进度摘要：' + turn['agent_summary']['text'])
         if turn.get('answer'):
             parts.append(turn['answer'])
+        if turn.get('generation_plan'):
+            parts.append('本轮已准备生成请求，模型为 ' + turn['generation_plan']['model'] + '。实际执行结果由画布记录。')
         for call in turn.get('tool_calls', []):
             result = json.dumps(call.get('result', {}), ensure_ascii=False)
             if len(result) > 12000:
@@ -218,23 +224,26 @@ async def recent_turns(conn, body, owner, conversation_id):
     limit = body.get('context_turns', 20)
     if not limit:
         return []
+    if body.get('canvas_project_id'):
+        limit = None
+    checkpoint = body.get('context_summary', {}).get('through_id')
     pack_id = body.get('last_id')
-    while pack_id and len(turns) < limit:
+    while pack_id and (limit is None or len(turns) < limit):
         pack = await pack_for(conn, pack_id, owner, conversation_id)
-        turns = [t for t in pack['body']['turns'] if t['status'] in ('completed', 'failed', 'interrupted')] + turns
+        eligible = [t for t in pack['body']['turns'] if t['status'] in ('completed', 'failed', 'interrupted')]
+        boundary = next((i for i, turn in enumerate(eligible) if turn['id'] == checkpoint), None)
+        turns = (eligible if boundary is None else eligible[boundary + 1:]) + turns
+        if boundary is not None:
+            break
         pack_id = pack['body'].get('prev_id')
-    checkpoint = body.get('context_summary', {})
-    boundary = next((i for i, t in enumerate(turns) if t['id'] == checkpoint.get('through_id')), None)
-    if boundary is not None:
-        turns = turns[boundary + 1:]
-    return turns[-limit:]
+    return turns if limit is None else turns[-limit:]
 
 
 async def recent_history(conn, body, owner, conversation_id):
     return history(await recent_turns(conn, body, owner, conversation_id))
 
 
-def submission_stats(raw_messages, prepared_messages, model, path, agent=False, folders=None):
+def submission_stats(raw_messages, prepared_messages, model, path, agent=False, folders=None, generation=None):
     attachments = [file for message in raw_messages for file in message.get('attachments', [])]
     text_chars = 0
     for message in prepared_messages:
@@ -244,7 +253,7 @@ def submission_stats(raw_messages, prepared_messages, model, path, agent=False, 
         elif isinstance(content, list):
             text_chars += sum(len(part.get('text', '')) for part in content
                               if part.get('type') in ('text', 'input_text'))
-    payload = request_body(model, prepared_messages, path, agent, allowed_paths=folders)
+    payload = request_body(model, prepared_messages, path, agent, allowed_paths=folders, generation=generation)
     return {'history_turns': max(0, sum(m.get('role') == 'user' for m in raw_messages) - 1), 'messages': len(prepared_messages),
             'text_chars': text_chars, 'attachments': len(attachments),
             'attachment_bytes': sum(file.get('size', 0) for file in attachments),
@@ -281,53 +290,78 @@ async def view_row(conn, row, owner, cursor=None):
     return {**row, 'body': body}
 
 
+def new_conversation(owner, options):
+    return {'kind': 'dialogue', 'owner_id': owner, 'title': '新对话', 'description': '',
+            'category_id': None, 'archived': False, 'first_id': None, 'last_id': None,
+            'turn_count': 0, 'pending_id': None, 'wiki_selections': [], **dialogue_options(options)}
+
+
 async def complete(pool, owner, conversation_id, pack_id, turn_id, key, model, messages, path, agent=False,
-                   previous_response_id=None, folders=None, summary_through=None):
+                   previous_response_id=None, folders=None, summary_through=None, input_tokens=None, generation=None):
     patch = {'status': 'completed'}
     try:
         continuation = any(m.get('type') == 'function_call_output' for m in messages)
-        if dialogue_context.needs_summary(messages):
-            async with pool.connection() as conn:
-                pack = await pack_for(conn, pack_id, owner, conversation_id)
-                turn = next(t for t in pack['body']['turns'] if t['id'] == turn_id)
-                turn['phase'] = 'summarizing'
-                await store(conn, pack_id, pack['body'])
-            messages, summary = await dialogue_context.compact(messages, key, model, path, continuation,
-                dialogue_context.SummaryStore(pool, owner, conversation_id, pack_id, turn_id))
-            if summary:
-                previous_response_id = None
-                async with pool.connection() as conn:
-                    row = await row_for(conn, conversation_id, owner)
-                    pack = await pack_for(conn, pack_id, owner, conversation_id)
-                    turn = next(t for t in pack['body']['turns'] if t['id'] == turn_id)
-                    turn['context_summary'] = summary
-                    turn['phase'] = 'answering'
-                    stats_messages = [*messages[:-1], {**messages[-1], 'attachments': turn.get('attachments', []) if not continuation else []}]
-                    turn['submission'] = submission_stats(stats_messages, messages, model, path, agent, folders)
-                    turn['submission']['summarized'] = True
-                    turn['context_ids'] = []
-                    if continuation:
-                        turn['agent_summary'] = summary
-                        turn['agent_context'] = messages
-                        turn.pop('provider_response_id', None)
-                    elif summary_through is not None:
-                        row['body']['context_summary'] = {**summary, 'through_id': summary_through}
-                        await store(conn, conversation_id, row['body'])
-                    await store(conn, pack_id, pack['body'])
-            else:
+        original, budget = messages, input_tokens
+        for attempt in range(2):
+            messages = original
+            if attempt or dialogue_context.needs_summary(messages, budget):
                 async with pool.connection() as conn:
                     pack = await pack_for(conn, pack_id, owner, conversation_id)
                     turn = next(t for t in pack['body']['turns'] if t['id'] == turn_id)
-                    turn['phase'] = 'answering'
+                    turn['phase'] = 'summarizing'
                     await store(conn, pack_id, pack['body'])
-        result = await inference.api(key, path, request_body(model, messages, path, agent, previous_response_id, folders))
+                messages, summary = await dialogue_context.compact(messages, key, model, path, continuation,
+                    dialogue_context.SummaryStore(pool, owner, conversation_id, pack_id, turn_id),
+                    input_tokens=budget, force=bool(attempt))
+                if summary:
+                    previous_response_id = None
+                    async with pool.connection() as conn:
+                        row = await row_for(conn, conversation_id, owner)
+                        pack = await pack_for(conn, pack_id, owner, conversation_id)
+                        turn = next(t for t in pack['body']['turns'] if t['id'] == turn_id)
+                        turn['context_summary'] = summary
+                        turn['phase'] = 'answering'
+                        stats_messages = [*messages[:-1], {**messages[-1], 'attachments': turn.get('attachments', []) if not continuation else []}]
+                        turn['submission'] = submission_stats(stats_messages, messages, model, path, agent, folders, generation)
+                        turn['submission']['summarized'] = True
+                        turn['context_ids'] = []
+                        if continuation:
+                            turn['agent_summary'] = summary
+                            turn['agent_context'] = messages
+                            turn.pop('provider_response_id', None)
+                        elif summary_through is not None:
+                            row['body']['context_summary'] = {**summary, 'through_id': summary_through}
+                            await store(conn, conversation_id, row['body'])
+                        await store(conn, pack_id, pack['body'])
+                else:
+                    async with pool.connection() as conn:
+                        pack = await pack_for(conn, pack_id, owner, conversation_id)
+                        turn = next(t for t in pack['body']['turns'] if t['id'] == turn_id)
+                        turn['phase'] = 'answering'
+                        await store(conn, pack_id, pack['body'])
+            try:
+                result = await inference.api(key, path, request_body(model, messages, path, agent,
+                                                                     previous_response_id, folders, generation))
+                break
+            except inference.ContextLengthExceeded:
+                if attempt or input_tokens is None or len(original) < 2:
+                    raise
+                budget = min(input_tokens, max(1024, dialogue_context.estimated_tokens(messages) // 4))
         call = function_call(result) if agent else None
         if call:
             patch.update(status='awaiting_tool', tool_calls=[call], usage=result.get('usage'),
                          provider_response_id=result.get('id'), provider_request_id=result.get('_request_id'),
                          agent_context=[*messages, *result.get('output', [])])
         else:
-            patch.update(answer=answer(result, path), usage=result.get('usage'), provider_request_id=result.get('_request_id'))
+            plan = canvas_generation.generation_plan(result, path, generation) if generation else None
+            patch.update(usage=result.get('usage'), provider_request_id=result.get('_request_id'))
+            if plan:
+                for index, image in enumerate(plan.get('images', [])):
+                    image['request_id'] = turn_id if index == 0 else uuid5(
+                        NAMESPACE_URL, f'hotpoor-director/generation/{conversation_id}/{turn_id}/{index}').hex
+                patch['generation_plan'] = plan
+            else:
+                patch['answer'] = answer(result, path)
     except inference.ProviderError as error:
         detail = ('命令已执行，但模型续接失败（400）；不会重复执行命令。'
                   if agent and error.code == 400 and any(m.get('type') == 'function_call_output' for m in messages)
@@ -375,15 +409,13 @@ class DialogueModelsHandler(PrivateHandler):
 class DialoguesHandler(PrivateHandler):
     async def get(self):
         async with self.projects.connection() as conn:
-            rows = await (await conn.scan("SELECT block_id, body - 'turns' AS body, createtime, updatetime FROM entities WHERE body->>'kind'='dialogue' AND body->>'owner_id'=%s ORDER BY updatetime DESC", (self.owner,), order_by='updatetime')).fetchall()
+            rows = await (await conn.scan("SELECT block_id, body - 'turns' AS body, createtime, updatetime FROM entities WHERE body->>'kind'='dialogue' AND body->>'owner_id'=%s AND NOT (body ? 'canvas_project_id') ORDER BY updatetime DESC", (self.owner,), order_by='updatetime')).fetchall()
             categories = await (await conn.scan("SELECT block_id, body, createtime, updatetime FROM entities WHERE body->>'kind'='dialogue_category' AND body->>'owner_id'=%s ORDER BY createtime", (self.owner,), order_by='createtime')).fetchall()
         self.finish({'conversations': rows, 'categories': categories})
 
     async def post(self):
         conversation_id = uuid.uuid4().hex
-        body = {'kind': 'dialogue', 'owner_id': self.owner, 'title': '新对话', 'description': '',
-                'category_id': None, 'archived': False, 'first_id': None, 'last_id': None,
-                'turn_count': 0, 'pending_id': None, 'wiki_selections': [], **dialogue_options(self.data())}
+        body = new_conversation(self.owner, self.data())
         async with self.projects.connection() as conn:
             row = await (await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) RETURNING *', (conversation_id, Jsonb(body)), block_id=conversation_id)).fetchone()
         self.finish({**row, 'body': {**row['body'], 'turns': [], 'pack_id': None, 'prev_id': None, 'next_id': None}})
@@ -412,7 +444,7 @@ class DialogueCategoryHandler(PrivateHandler):
 
 
 class DialogueHandler(PrivateHandler):
-    async def get(self, conversation_id):
+    async def get(self, conversation_id, *, missing_ok=False):
         tasks = self.application.settings.setdefault('dialogue_tasks', {})
         cursor = self.get_query_argument('cursor', None)
         context_id = self.get_query_argument('context', None)
@@ -421,7 +453,13 @@ class DialogueHandler(PrivateHandler):
         if context_id is not None and not ID.fullmatch(context_id):
             raise HTTPError(400, reason='上下文记录 ID 不正确')
         async with self.projects.connection() as conn:
-            row = await row_for(conn, conversation_id, self.owner)
+            try:
+                row = await row_for(conn, conversation_id, self.owner)
+            except HTTPError as error:
+                if not missing_ok or error.status_code != 404:
+                    raise
+                self.finish({'body': {'turns': [], 'pack_size': 50}})
+                return
             if context_id is not None:
                 self.finish(await context_for(conn, row, self.owner, context_id))
                 return
@@ -430,8 +468,9 @@ class DialogueHandler(PrivateHandler):
                                           and int(time.time() * 1000) - row['body'].get('pending_started_at', 0) > PENDING_TIMEOUT_MS)
         self.finish(result)
 
-    async def post(self, conversation_id):
-        data = self.data()
+    async def post(self, conversation_id, data=None, *, canvas=False):
+        if data is None:
+            data = self.data()
         tasks = self.application.settings.setdefault('dialogue_tasks', {})
         if data.get('action') == 'tool_result':
             tool_id, output = data.get('tool_id'), data.get('output')
@@ -536,6 +575,7 @@ class DialogueHandler(PrivateHandler):
             return
         question = validate_question(data)
         file_ids = attachment_ids(data)
+        generation = canvas_generation.plan_context(data.get('generation_context'), data['question']) if canvas else None
         async with self.projects.connection() as conn:
             row = await row_for(conn, conversation_id, self.owner)
             duplicates = await (await conn.scan("SELECT block_id FROM entities WHERE body->>'kind'='dialogue_pack' AND body->>'conversation_id'=%s AND body->>'owner_id'=%s AND body->'turns' @> %s", (conversation_id, self.owner, Jsonb([{'id': data['request_id']}])))).fetchall()
@@ -553,7 +593,8 @@ class DialogueHandler(PrivateHandler):
                 raise HTTPError(502, reason=str(error)) from None
             inference.save_keys(self.settings['config'], value)
             model = data.get('model')
-            if not isinstance(model, str) or model not in {m['id'] for m in language_models(profile['models'])}:
+            selected = next((item for item in language_models(profile['models']) if item['id'] == model), None)
+            if selected is None:
                 raise HTTPError(400, reason='此 AK 当前无法使用所选语言模型，请刷新列表')
             key = profile['api_key']
         path = endpoint(model, data.get('protocol', 'auto'))
@@ -566,6 +607,7 @@ class DialogueHandler(PrivateHandler):
         async with self.projects.connection() as conn:
             row = await row_for(conn, conversation_id, self.owner)
             body = row['body']
+            input_tokens = dialogue_context.input_budget(selected, self.settings['config']) if body.get('canvas_project_id') else None
             if body.get('pending_id'):
                 if body['pending_id'] == data['request_id']:
                     self.finish(await view_row(conn, row, self.owner))
@@ -582,7 +624,13 @@ class DialogueHandler(PrivateHandler):
             if saved_summary:
                 messages.insert(0, dialogue_context.memory_message(saved_summary['text']))
             attachments = [public_file(await file_for(conn, file_id, self.owner, conversation_id)) for file_id in file_ids]
-            messages.append({'role': 'user', 'content': question, 'attachments': attachments})
+            documents, content = [], question
+            if body.get('canvas_project_id'):
+                from backend.canvas_documents import document_context
+                documents, content = await document_context(conn, self.owner, body['canvas_project_id'], data.get('document_ids', []), question)
+                if dialogue_context.estimated_tokens([{'content': content}]) >= input_tokens:
+                    raise HTTPError(400, reason='当前问题和所选文档超过模型的输入预算，请缩短输入、减少引用或切换模型')
+            messages.append({'role': 'user', 'content': content, 'attachments': attachments})
             if agent:
                 names = data.get('credential_names', [])
                 if not isinstance(names, list) or len(names) > 100 or any(not isinstance(n, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', n) for n in names):
@@ -625,7 +673,7 @@ class DialogueHandler(PrivateHandler):
                         while index < len(messages) and messages[index].get('role') == 'system':
                             index += 1
                         messages.insert(index, {'role': 'system', 'content': supplement})
-            submission = submission_stats(raw_messages, messages, model, path, agent, folders)
+            submission = submission_stats(raw_messages, messages, model, path, agent, folders, generation)
             if saved_summary:
                 submission['summarized'] = True
             pack = await pack_for(conn, body['last_id'], self.owner, conversation_id) if body.get('last_id') else None
@@ -644,11 +692,13 @@ class DialogueHandler(PrivateHandler):
                     'context_ids': [item['id'] for item in context_turns], 'submission': submission,
                     'protocol': path, 'mode': 'agent' if agent else 'chat', 'allowed_paths': folders,
                     'status': 'running', 'created_at': int(time.time() * 1000)}
+            if documents:
+                turn['documents'] = documents
             if wiki_report is not None:
                 turn['wiki_retrieval'] = wiki_report
             if saved_summary:
                 turn['context_summary'] = saved_summary
-            if dialogue_context.needs_summary(messages):
+            if dialogue_context.needs_summary(messages, input_tokens):
                 turn['phase'] = 'summarizing'
             pack['body']['turns'].append(turn)
             await store(conn, pack['block_id'], pack['body'])
@@ -663,8 +713,10 @@ class DialogueHandler(PrivateHandler):
                 body['title'] = question[:60]
             row = await store(conn, conversation_id, body)
             result = await view_row(conn, row, self.owner)
-        task = asyncio.create_task(complete(self.projects, self.owner, conversation_id, pack['block_id'], turn['id'], key, model, messages, path, agent, folders=folders,
-                                            summary_through=context_turns[-1]['id'] if context_turns else None))
+        summary_through = context_turns[-1]['id'] if context_turns else (saved_summary or {}).get('through_id')
+        task = asyncio.create_task(complete(self.projects, self.owner, conversation_id, pack['block_id'], turn['id'], key, model,
+                                            messages, path, agent, folders=folders, summary_through=summary_through,
+                                            input_tokens=input_tokens, generation=generation))
         tasks[conversation_id] = task
         def done(finished):
             if tasks.get(conversation_id) is finished:
@@ -673,6 +725,38 @@ class DialogueHandler(PrivateHandler):
                 finished.exception()
         task.add_done_callback(done)
         self.finish(result)
+
+
+class CanvasDialogueHandler(DialogueHandler):
+    def conversation_id(self, project_id):
+        # The project ID namespaces private data. Accounts with the same canvas
+        # open each keep their own history and use their own application AK.
+        return uuid5(NAMESPACE_URL, f'hotpoor-director/canvas-dialogue/{self.owner}/{project_id}').hex
+
+    async def get(self, project_id):
+        await super().get(self.conversation_id(project_id), missing_ok=True)
+
+    async def post(self, project_id):
+        data = self.data()
+        conversation_id = self.conversation_id(project_id)
+        action = data.get('action', 'send')
+        if action == 'send':
+            data = {field: data[field] for field in ('question', 'request_id', 'credential_id', 'model', 'document_ids',
+                                                    'generation_context') if field in data}
+            validate_question(data)
+        elif action == 'configure':
+            data = {'action': action, **dialogue_options({'pack_size': data.get('pack_size')})}
+        elif action == 'acknowledge':
+            await super().post(conversation_id, {'action': action})
+            return
+        else:
+            raise HTTPError(400, reason='画布对话操作不正确')
+        body = new_conversation(self.owner, {'pack_size': 50})
+        body['canvas_project_id'] = project_id
+        async with self.projects.connection() as conn:
+            await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT DO NOTHING',
+                               (conversation_id, Jsonb(body)), block_id=conversation_id)
+        await super().post(conversation_id, data, canvas=True)
 
 
 async def close_dialogues(application):

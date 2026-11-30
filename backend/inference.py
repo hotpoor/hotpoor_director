@@ -95,7 +95,13 @@ async def discover_models(key):
     models={}
     for item in items:
         if isinstance(item,dict) and isinstance(item.get('id'),str) and re.fullmatch(r'[a-zA-Z0-9_.:/-]{1,200}',item['id']):
-            models[item['id']]={'id':item['id'],'type':item.get('type') if item.get('type') in ('image','video','llm') else None}
+            entry = {'id': item['id'], 'type': item.get('type') if item.get('type') in ('image', 'video', 'llm') else None}
+            if entry['type'] == 'llm':
+                for field in ('context_window', 'context_length', 'max_input_tokens', 'max_output_tokens'):
+                    limit = item.get(field)
+                    if type(limit) is int and limit > 0:
+                        entry[field] = limit
+            models[item['id']] = entry
     return list(models.values())
 
 
@@ -131,6 +137,27 @@ class ProviderError(Exception):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
+
+
+class ContextLengthExceeded(ProviderError):
+    pass
+
+
+def provider_error_type(path, status, body):
+    if path in ('/v1/responses', '/v1/chat/completions') and status in (200, 400, 413, 422):
+        try:
+            payload = json.loads(body) if isinstance(body, (bytes, str)) else body
+            detail = payload.get('error') if isinstance(payload, dict) else None
+            if isinstance(detail, dict):
+                codes = {'context_length_exceeded', 'context_window_exceeded', 'prompt_too_long', 'input_too_long'}
+                message = detail.get('message')
+                if any(str(detail.get(field, '')).lower() in codes for field in ('code', 'type', 'upstream_code')) or (
+                    isinstance(message, str) and re.search(r'maximum context length|prompt is too long', message, re.I)
+                ):
+                    return ContextLengthExceeded
+        except (TypeError, ValueError):
+            pass
+    return ProviderError
 
 
 def provider_error_message(status, body=None, headers=None, key=''):
@@ -177,15 +204,21 @@ async def api(key, path, data=None):
             request_timeout=300 if data is not None else 45, follow_redirects=False))
     except HTTPClientError as error:
         response = error.response
-        message = provider_error_message(error.code, getattr(response, 'body', None), getattr(response, 'headers', None), key)
+        body = getattr(response, 'body', None)
+        message = provider_error_message(error.code, body, getattr(response, 'headers', None), key)
         if error.code == 599 and data is not None:
             message = '提交结果未确认，服务可能已受理；请在服务控制台确认，勿直接重复生成'
-        raise ProviderError(f'service-inference：{message}（{error.code}）', error.code) from None
+        error_type = provider_error_type(path, error.code, body)
+        if error_type is ContextLengthExceeded:
+            message = '所选模型的上下文过长'
+        raise error_type(f'service-inference：{message}（{error.code}）', error.code) from None
     try:
         result = json.loads(response.body)
         if not isinstance(result, dict):
             raise ValueError()
         if result.get('error'):
+            if provider_error_type(path, 200, result) is ContextLengthExceeded:
+                raise ContextLengthExceeded('service-inference：所选模型的上下文过长')
             raise ProviderError('service-inference：'+provider_error_message(200, result, response.headers, key))
         if path.startswith(('/text-to-video/kling-', '/image-to-video/kling-', '/omni-video/kling-',
                             '/image-generation/kling-', '/tasks?')) and result.get('code') != 0:
