@@ -508,6 +508,38 @@ def test_project_membership_roles_links_and_revocation(gateway):
     assert not any(p['block_id']==pid for p in c.get('/hotpoor/director/api/projects').json()['projects'])
 
 
+def test_cloud_stage_controls_require_canvas_and_actor_access(gateway):
+    from psycopg.types.json import Jsonb
+
+    client, app, (owner, editor) = gateway
+    base = '/hotpoor/director/api/'
+    login(client, owner)
+    project = client.post(base + 'projects', json={'title': '阶段生成的成员边界'}).json()['block_id']
+    other = client.post(base + 'projects', json={'title': '另一画布'}).json()['block_id']
+    membership = base + 'collaboration/' + project + '/members'
+    access = {'login': editor['login'], 'role': 'editor', 'can_generate': True}
+    assert client.post(membership, json=access).status_code == 200
+    run_id = uuid.uuid4().hex
+    run = {'kind': 'canvas_generation_run', 'owner_id': editor['user_id'], 'project_id': project,
+           'state': 'ready', 'revision': 1, 'through_stage': 0, 'pause_between_stages': False,
+           'stages': [[{'id': 'a', 'request_id': uuid.uuid4().hex, 'model': 'si:fixture',
+                        'prompt': '初始提示词', 'references': []}]]}
+    with app.db('xialiwei_api' + str(int(run_id, 16) % 2 + 1)) as conn:
+        conn.execute('INSERT INTO director.entities(block_id,body) VALUES(%s,%s)', (run_id, Jsonb(run)))
+    path = base + 'projects/' + project + '/generation-runs'
+    assert client.get(path + '/' + run_id).status_code == 404
+    assert client.get(base + 'projects/' + other + '/generation-runs/' + run_id).status_code == 404
+    login(client, editor)
+    assert client.get(path).json()['runs'][0]['id'] == run_id
+    started = client.post(path + '/' + run_id, json={'action': 'resume', 'revision': 1})
+    assert started.status_code == 200 and started.json()['state'] == 'running'
+    assert client.post(path + '/' + run_id, json={'action': 'pause', 'revision': 1}).status_code == 409
+    login(client, owner)
+    assert client.post(membership, json={**access, 'can_generate': False}).status_code == 200
+    login(client, editor)
+    assert client.post(path + '/' + run_id, json={'action': 'pause', 'revision': 2}).status_code == 403
+
+
 def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
     from unittest.mock import AsyncMock, Mock
     import director

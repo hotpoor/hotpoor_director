@@ -940,6 +940,9 @@ async def submit(handler, project_id, data):
         if config.get('generation_worker'):
             body['generation_worker'] = config['generation_worker']
         async with handler.jobs.connection() as conn:
+            if 'generation_run_id' in data:
+                from backend.canvas_generation_runs import authorize_submission
+                await authorize_submission(conn, project_id, handler.owner, actor['user_id'], data)
             inserted=await (await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING block_id',(job_id,Jsonb(body)), block_id=job_id)).fetchone()
         if inserted:
             manager.launch(job_id,body,payload)

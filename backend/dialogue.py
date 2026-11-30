@@ -53,7 +53,8 @@ def request_body(model, messages, path, agent=False, previous_response_id=None, 
         if previous_response_id:
             body['previous_response_id'] = previous_response_id
     elif generation:
-        body.update(tools=[canvas_generation.request_tool(generation, path)], tool_choice='auto')
+        body.update(tools=[canvas_generation.request_tool(generation, path), canvas_generation.staged_tool(generation, path)],
+                    tool_choice='auto')
     return body
 
 
@@ -123,8 +124,12 @@ def history(turns):
             parts.append('代理执行进度摘要：' + turn['agent_summary']['text'])
         if turn.get('answer'):
             parts.append(turn['answer'])
-        if turn.get('generation_plan'):
-            parts.append('本轮已准备生成请求，模型为 ' + turn['generation_plan']['model'] + '。实际执行结果由画布记录。')
+        if plan := turn.get('generation_plan'):
+            if 'run_id' in plan:
+                stages = ' → '.join('、'.join(stage) for stage in plan['stages'])
+                parts.append('本轮的生成阶段及任务编号：' + stages + '。进度和最终提示词保存在画布流程中。')
+            else:
+                parts.append('本轮已准备生成请求，模型为 ' + plan['model'] + '。实际执行结果由画布记录。')
         for call in turn.get('tool_calls', []):
             result = json.dumps(call.get('result', {}), ensure_ascii=False)
             if len(result) > 12000:
@@ -378,6 +383,10 @@ async def complete(pool, owner, conversation_id, pack_id, turn_id, key, model, m
         if turn['status'] == 'running':
             if patch.get('tool_calls'):
                 patch['tool_calls'] = [*turn.get('tool_calls', []), *patch['tool_calls']]
+            plan = patch.get('generation_plan')
+            if plan and 'stages' in plan:
+                from backend.canvas_generation_runs import create_run
+                patch['generation_plan'] = await create_run(conn, owner, row['body']['canvas_project_id'], turn, plan)
             turn.update(patch, finished_at=int(time.time() * 1000))
             await store(conn, pack_id, pack['body'])
             if patch['status'] != 'awaiting_tool':

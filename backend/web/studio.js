@@ -162,9 +162,10 @@
     }
     resetGenerationChat();
     generationFeedback.clear();
-    state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = []; reorderAvailable=false;spending.close();$('#spending-notice').textContent='';
+    state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = []; state.jobHistoryReady = false; reorderAvailable=false;spending.close();$('#spending-notice').textContent='';
     updateProjectUrl(project.block_id);
     copyProjectId.title = project.block_id;
+    if(!window.directorPublicShare)canvasDialogue.openProject(project.block_id);
     $('#dashboard').hidden = true; $('#editor').hidden = false; $('#project-title').textContent = project.body.title;
     saveLabel('已保存'); tell(modelError || state.modelError || ''); renderCanvas(); renderQueue(); window.dispatchEvent(new Event('director-project-opened'));
   }
@@ -821,6 +822,7 @@
     }
   }
   function receiveJobHistory(update) {
+    state.jobHistoryReady = true;
     let rows=update.history;
     if(!rows){
       const history=new Map(state.history.map(row=>[row.block_id,row]));
@@ -831,6 +833,7 @@
     reorderAvailable=!!update.reorder_available;
     if(JSON.stringify(rows)!==JSON.stringify(state.history))applyHistory(rows);
     renderQueue();renderSpending();renderGenerationChat();
+    canvasDialogue.jobsChanged();
   }
   function costText(body){return body.cost ? `${body.cost.currency} ${body.cost.amount}（${body.cost.source==='provider_log'?'控制台账单':'服务返回'}）` : body.provider==='service-inference'?'费用未提供':'本地生成 · 未统计电费/设备成本';}
   function costTotals(rows){
@@ -1372,7 +1375,9 @@
   let chatMode = 'dialogue';
   const canvasDialogue = window.createCanvasDialogue({request, esc, uid, date, changed: renderGenerationChat,
     showDocuments: () => selectChatMode('documents'), usePrompt: useGenerationPrompt,
-    generationContext: canvasGenerationContext, executeGeneration: executeDialogueGeneration,
+    generationContext: canvasGenerationContext, executeGeneration: executeDialogueGeneration, executeRunTask,
+    generationJobs: () => new Map(state.history.map(row=>[row.block_id,row])), canRunGeneration: () => state.jobHistoryReady && dialogueCanGenerate(),
+    generationBusy: () => sendingChat||importing,
     requestedModel, modelPreference: dialogueModelPreference, switchMediaModel});
   chatModes.onclick = event => {
     const button = event.target.closest('[data-canvas-chat-mode]');
@@ -1550,9 +1555,11 @@
     if(!dialogueCanGenerate())return {};
     const choices=generationSelections(window.directorCloud?'cloud':null);
     if(!choices.length)return {};
-    const chatCards=new Set(cards().filter(card=>card.generation_chat===true).map(card=>card.id));
-    const lastImage=state.history.find(row=>chatCards.has(row.body.card_id)&&row.body.type==='image'&&
+    const canvasCards=new Map(cards().map(card=>[card.id,card]));
+    const images=state.history.filter(row=>canvasCards.has(row.body.card_id)&&row.body.type==='image'&&
       row.body.status==='completed'&&row.body.outputs.length);
+    const lastImage=images.find(row=>canvasCards.get(row.body.card_id).generation_chat===true);
+    const lastCanvasImage=images[0];
     const models=[...new Set(choices.map(({model})=>model.id))];
     const modelTypes={}, preferredModels={}, selections={};
     for(const [type,{select,options}] of Object.entries(preferredMedia)){
@@ -1563,7 +1570,8 @@
     }
     const requested=requestedModel(message,choices.map(choice=>choice.model));
     return {context:{models,model_types:modelTypes,preferred_models:preferredModels,requested_model:requested,
-      latest_image:lastImage?'output:'+lastImage.block_id+':0':null},selections};
+      latest_image:lastImage?'output:'+lastImage.block_id+':0':null,
+      latest_canvas_image:lastCanvasImage?'output:'+lastCanvasImage.block_id+':0':null},selections};
   }
   function dialogueMediaSelection(id,selections){
     const choices=generationSelections(window.directorCloud?'cloud':null).filter(({model})=>model.id===id);
@@ -1581,15 +1589,26 @@
     const requests=canvasDialogue.generationRequests(turn).filter(item=>!existing.has(item.request_id));
     if(!requests.length)return;
     const plan=turn.generation_plan;
-    const selected=dialogueMediaSelection(plan.model,selections);
+    await executeDialogueRequests(plan.model,requests,plan.references,report,selections);
+  }
+  async function executeRunTask(runId,run,task,report){
+    if(!dialogueCanGenerate())throw Error('当前画布不允许生成');
+    const tasks=new Map(run.stages.flat().map(item=>[item.id,item]));
+    const references=task.references.map(ref=>ref.material||`output:${tasks.get(ref.task).request_id}:${ref.output_index}`);
+    const meta={generation_run_id:runId,generation_run_revision:run.revision};
+    await executeDialogueRequests(task.model,[task],references,report,run.selections,meta);
+  }
+  async function executeDialogueRequests(model,requests,references,report,selections,meta){
+    const selected=dialogueMediaSelection(model,selections);
     if(!selected)throw Error('指定模型在此画布没有可用的应用 AK 或本地配置');
     const materials=generationChatMaterials();
-    const refs=plan.references.map((id,index)=>{
+    const refs=references.map((id,index)=>{
       const material=materials.get(id);
-      if(!material?.url)throw Error('本轮引用的图片已不可用');
+      if(!material?.url)throw Error('本轮引用的参考成品已不可用');
       return {...material,number:index+1};
     });
-    await submitChatGeneration({selection:selected,requests,refs,report});
+    await submitChatGeneration({selection:selected,requests,refs,report,meta});
+    if(meta)return;
     const type=selected.model.type;
     const control=preferredMedia[type];
     if(selections?.[type]===control.select.value&&mediaChoiceValue(selected)!==control.select.value&&
@@ -1640,8 +1659,8 @@
     const chatCardIds=new Set(cards().filter(card=>card.generation_chat===true).map(card=>card.id));
     const labels={completed:'已完成',failed:'生成失败',queued:'排队中',submitting:'提交中',running:'生成中',stopping:'正在停止',cancelled:'已停止'};
     const turns=canvasDialogue.history(dialogueCanGenerate(),new Map(state.history.map(row=>[row.block_id,row])));
-    const batches=new Map(turns.flatMap(({time,images})=>images?.map(({request_id},index)=>
-      [request_id,{time,order:index+1,total:images.length}])||[]));
+    const batches=new Map(turns.flatMap(({time,images})=>images?.map(({request_id,id},index)=>
+      [request_id,{time,order:index+1,label:id||`${index+1}/${images.length}`}])||[]));
     for(const row of state.history){
       if(!chatCardIds.has(row.body.card_id))continue;
       const batch=batches.get(row.block_id);
@@ -1649,7 +1668,7 @@
       turns.push({time:batch?.time??row.createtime,order:batch?.order??0,
         markup:`<article class="generation-chat-turn" data-chat-job="${row.block_id}">
         <p class="generation-chat-message">${esc(row.body.params?.prompt)}</p>
-        <small class="canvas-turn-meta" title="${esc(row.body.credential_name)}"><strong class="canvas-turn-model">${esc(String(row.body.model??'').replace(/^si:/,''))}</strong><time>${date(row.createtime)}</time><span class="canvas-turn-status" data-state="${esc(row.body.status)}">${batch?`${batch.order}/${batch.total} · `:''}${esc(label)}</span></small>
+        <small class="canvas-turn-meta" title="${esc(row.body.credential_name)}"><strong class="canvas-turn-model">${esc(String(row.body.model??'').replace(/^si:/,''))}</strong><time>${date(row.createtime)}</time><span class="canvas-turn-status" data-state="${esc(row.body.status)}">${batch?`${esc(batch.label)} · `:''}${esc(label)}</span></small>
         ${row.body.error?`<p class="canvas-response-state" data-state="error" data-result-part="error">${esc(row.body.error)}</p>`:''}
         ${row.body.outputs.map((_,index)=>`<div data-result-part="output:${index}">${jobMedia(row,index,false,false)}${materialHandle('output:'+row.block_id+':'+index)}</div>`).join('')}
       </article>`});
@@ -1796,13 +1815,17 @@
     if(event.target.classList.contains('canvas-composer'))closeChatTools();
   });
   chatHistory.onclick=event=>{
-    const button=event.target.closest('[data-dialogue-earlier],[data-dialogue-prompt],[data-dialogue-save-document],[data-dialogue-generate]');
+    const button=event.target.closest('[data-dialogue-earlier],[data-dialogue-prompt],[data-dialogue-save-document],[data-dialogue-generate],[data-dialogue-run]');
     if(!button)return;
     if(button.hasAttribute('data-dialogue-earlier')){
       const height=chatHistory.scrollHeight;
       button.disabled=true;
       canvasDialogue.loadOlder().then(()=>{chatHistory.scrollTop+=Math.max(0,chatHistory.scrollHeight-height);})
         .finally(()=>{button.disabled=false;});
+      return;
+    }
+    if(button.dataset.dialogueRun){
+      void canvasDialogue.controlRun(button.dataset.dialogueRun,button.dataset.runAction,button.dataset.runTask);
       return;
     }
     if(button.dataset.dialogueGenerate){canvasDialogue.submitGeneration(button.dataset.dialogueGenerate);return;}
@@ -1854,7 +1877,7 @@
     chatPrompt.focus();
   });
   chatSource.onchange = refreshGenerationChatModels;
-  async function submitChatGeneration({selection,requests,refs,report,signature}){
+  async function submitChatGeneration({selection,requests,refs,report,signature,meta}){
     if(sendingChat||importing)throw Error('请等待当前生成提交或素材上传完成');
     if(!canBoxImport())throw Error('当前画布不可编辑');
     const {model,key}=selection, project=state.project;
@@ -1886,7 +1909,7 @@
           changed();
         }
         const outputStorage=window.directorCloud||$('#asset-import-mode').value==='cloud'?'cloud':'local';
-        bodies=prepared.map(params=>({...params,card_id:card.id,credential_id:key?.id,output_storage:outputStorage}));
+        bodies=prepared.map(params=>({...params,...meta,card_id:card.id,credential_id:key?.id,output_storage:outputStorage}));
         if(signature)pendingChatRequest={signature,body:bodies[0]};
       }
       report('保存并提交…');
@@ -1906,6 +1929,7 @@
       return rows;
     }finally{
       importing=sendingChat=false;
+      canvasDialogue.jobsChanged();
       chatPrompt.readOnly=chatModel.disabled=chatSource.disabled=false;
       refreshGenerationChatModels();
       renderChatReferences();

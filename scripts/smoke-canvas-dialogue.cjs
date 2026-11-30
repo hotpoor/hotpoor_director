@@ -13,7 +13,7 @@ app.whenReady().then(async () => {
   const backend = spawn(path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'),
     ['tests/inference_backend.py', 'serve', '--port', '0', '--desktop', '--dev'],
     {cwd: root, stdio: ['pipe', 'pipe', 'inherit'],
-      env: {...process.env, DIRECTOR_DATA_DIR: directory, DIRECTOR_BOOTSTRAP_TOKEN: 'canvas-dialogue-smoke'}});
+      env: {...process.env, DIRECTOR_DATA_DIR: directory, DIRECTOR_BOOTSTRAP_TOKEN: 'canvas-dialogue-smoke', DIRECTOR_TEST_STAGED_COMFY: '1'}});
   let result = 0;
   try {
     const port = await new Promise((resolve, reject) => {
@@ -282,6 +282,81 @@ app.whenReady().then(async () => {
     })()`);
     await wait("$test('#canvas-dialogue-model').value==='gpt-6-fixture-canvas' && $test('#canvas-dialogue-image-model').value==='si:seedream-5-0-lite-260128|'+generationKey");
     await js(`(()=>{
+      window.stagedAttempts=[]; window.stagedReads=[];
+      window.stagedFetch=window.fetch;
+      window.fetch=async(url,options)=>{
+        if(String(url).endsWith('/generate')){
+          const body=JSON.parse(options.body);
+          if(body.generation_run_id)stagedAttempts.push(body);
+        }
+        if(String(url).startsWith('/api/outputs/')&&!options)stagedReads.push(String(url));
+        return stagedFetch(url,options);
+      };
+      window.directorStorage.uploadFile=async()=>({url:'https://fixture.example/workflow-reference.png'});
+      sendCanvasQuestion('先同时生成三张流程测试图，完成后用 B 的成品生成 D，再用 D 的成品在本地 Z Image Turbo 生成 E。每阶段等我确认。');
+    })()`);
+    await wait(`(async()=>{
+      const turn=(await testApi(chatPath)).body.turns[0];
+      if(turn?.error)throw Error(turn.error);
+      if(!turn?.generation_plan?.run_id)return false;
+      window.stagedRunPath='/api/projects/'+projectId+'/generation-runs/'+turn.generation_plan.run_id;
+      return stagedAttempts.length===3 && !directorStudio.busy() && !!$test('[data-run-action="pause"]');
+    })()`);
+    await js(`(async()=>{
+      const run=await testApi(stagedRunPath);
+      window.stagedIds=Object.fromEntries(run.stages.flat().map(task=>[task.id,task.request_id]));
+      const early=await fetch('/api/projects/'+projectId+'/generate',{
+        method:'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf='))?.slice(6)||'')},
+        body:JSON.stringify({...stagedAttempts[0],request_id:stagedIds.E,prompt:'过早提交阶段三'})});
+      if(early.status!==409)throw Error('Backend accepted a job in a future stage: '+early.status);
+      $test('[data-run-action="pause"]').click();
+    })()`);
+    await wait("$test('[data-generation-run] [role=status]')?.textContent.includes('已暂停')");
+    await wait(`['A','B','C'].every(id=>!!$test('[data-chat-job="'+stagedIds[id]+'"] img'))`);
+    await js("sendCanvasQuestion('用 gpt-6-fixture-canvas 回答这一轮（分包恢复）')");
+    await wait(`(async()=>{
+      const turn=(await testApi(chatPath)).body.turns[0];
+      return turn?.question.endsWith('（分包恢复）') && turn?.status==='completed';
+    })()`);
+    await js(`(async()=>{
+      const run=await testApi(stagedRunPath);
+      if(run.state!=='paused'||stagedAttempts.filter(body=>body.prompt.startsWith('流程测试')).length!==3)
+        throw Error('Paused run submitted a later stage');
+      const blocked=await fetch('/api/projects/'+projectId+'/generate',{
+        method:'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf='))?.slice(6)||'')},
+        body:JSON.stringify({...stagedAttempts[0],request_id:stagedIds.D,prompt:'校验暂停',generation_run_revision:run.revision})});
+      if(blocked.status!==409)throw Error('Paused run accepted a pending job');
+      await directorStudio.openProject(projectId);
+      $test('#toggle-generation-chat').click();
+    })()`);
+    await wait("!!$test('[data-run-task=D][data-run-action=edit]') && $test('[data-generation-run] [role=status]')?.textContent.includes('已完成 3/5')");
+    await js(`$test('[data-run-task=D][data-run-action=edit]').click()`);
+    await wait("!!$test('.director-message-dialog textarea:not([hidden])')");
+    await js(`(()=>{
+      $test('.director-message-dialog textarea').value='流程测试 D 修订\\n保留 @素材1 的构图';
+      $test('.director-message-dialog form').requestSubmit();
+    })()`);
+    await wait(`(async()=>{
+      const run=await testApi(stagedRunPath);
+      return run.stages[1][0].prompt==='流程测试 D 修订\\n保留 @素材1 的构图'&&!$test('[data-run-action=resume]').disabled;
+    })()`);
+    await js("$test('[data-run-action=resume]').click()");
+    await wait(`!!$test('[data-chat-job="'+stagedIds.D+'"] img') && $test('[data-generation-run] [role=status]')?.textContent.includes('等待确认下一阶段')`);
+    await js(`(()=>{
+      const dispatched=stagedAttempts.filter(body=>body.prompt.startsWith('流程测试'));
+      if(dispatched.length!==4||!dispatched[3].prompt.includes('图1')||!stagedReads.includes('/api/outputs/'+stagedIds.B+'/0'))
+        throw Error('Stage 2 did not use the edited prompt and the specific B result');
+      $test('[data-run-action=resume]').click();
+    })()`);
+    await wait(`!!$test('[data-chat-job="'+stagedIds.E+'"] img') && $test('[data-generation-run] [role=status]')?.textContent.includes('已完成 5/5')`);
+    await js(`(()=>{
+      const dispatched=stagedAttempts.filter(body=>body.prompt.startsWith('流程测试'));
+      if(dispatched.map(body=>body.request_id).join()!==Object.values(stagedIds).join()||
+         dispatched.at(-1).model!=='z-image-turbo'||!stagedReads.includes('/api/outputs/'+stagedIds.D+'/0'))
+        throw Error('Stage 3 used the wrong adapter or result, or repeated a job');
+      window.fetch=stagedFetch;
+    })()`);
+    await js(`(()=>{
       $test('[data-canvas-chat-mode="dialogue"]').click();
       const history=$test('#generation-chat-history').getBoundingClientRect();
       const composer=$test('#canvas-dialogue-form').getBoundingClientRect();
@@ -306,7 +381,7 @@ app.whenReady().then(async () => {
       console.log('Screenshots:',directory);
     }
     win.destroy();
-    console.log('Canvas dialogue: application AK, documents, linked packs, model routing, verbatim generation, ordered batch outputs, and interrupted batch resume verified.');
+    console.log('Canvas dialogue: application AK, documents, linked packs, model routing, verbatim generation, ordered batch outputs, staged dependencies, persisted pause and prompt editing, and stage review verified.');
   } catch (error) {
     console.error(error);
     result = 1;

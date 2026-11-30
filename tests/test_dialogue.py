@@ -70,6 +70,43 @@ def test_canvas_media_action_preserves_image_order_and_rejects_partial_plans(que
     assert plan_context(selection, '帮我写用于生成八张独立角色卡的 JSON 指令') is None
 
 
+def test_staged_tool_keeps_order_and_resolves_only_earlier_same_run_references():
+    import json
+    from backend.canvas_generation import generation_plan, plan_context
+
+    image, video = 'si:image-model', 'si:video-model'
+    last = 'output:' + 'b' * 32 + ':0'
+    context = plan_context({'models': [image, video], 'model_types': {'image': [image], 'video': [video]},
+                            'preferred_models': {'image': image, 'video': video}, 'latest_canvas_image': last},
+                           '先并行生成两张图，再用其中一张生成视频。')
+    data = {'stages': [[{'id': 'a', 'model': 'preferred_image', 'prompt': '背景', 'references': ['latest_image']},
+                        {'id': 'b', 'model': 'preferred_image', 'prompt': '人物', 'references': []}],
+                       [{'id': 'c', 'model': 'preferred_video', 'prompt': '基于 @素材1 行走', 'references': ['b:0']}]],
+            'pause_between_stages': True}
+
+    def plan():
+        response = {'output': [{'type': 'function_call', 'name': 'generate_media_stages',
+                                'arguments': json.dumps(data)}]}
+        return generation_plan(response, '/v1/responses', context)
+
+    steps = plan()['stages']
+    assert [step['id'] for step in steps[0]] == ['a', 'b']
+    assert steps[0][0]['references'] == [{'material': last}]
+    assert steps[1][0]['model'] == video
+    assert steps[1][0]['references'] == [{'task': 'b', 'output_index': 0}]
+    flat = {'output': [{'type': 'function_call', 'name': 'generate_media',
+                        'arguments': json.dumps({'model': 'preferred_image', 'prompts': ['甲', '乙'], 'references': []})}]}
+    with pytest.raises(ProviderError, match='阶段指令'):
+        generation_plan(flat, '/v1/responses', context)
+    data['stages'][0][0]['references'] = ['b:0']
+    with pytest.raises(ProviderError, match='更早阶段'):
+        plan()
+    data['stages'][0][0]['references'] = []
+    data['stages'][0][1]['model'] = 'preferred_video'
+    with pytest.raises(ProviderError, match='2 张图'):
+        plan()
+
+
 def test_canvas_image_and_video_preferences_resolve_independently():
     from backend.canvas_generation import generation_plan, plan_context
 

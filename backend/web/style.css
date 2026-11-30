@@ -511,3 +511,10 @@ a[href^="file://"]:hover{color:#f4c078}
   .canvas-composer { padding-bottom:max(14px,env(safe-area-inset-bottom)); }
   #generation-chat-history { gap:18px; padding-top:16px; }
 }
+
+.canvas-generation-run { display:grid; gap:8px; }
+.canvas-generation-run .canvas-dialogue-turn-actions { align-items:center; justify-content:space-between; margin:0; }
+.canvas-run-stage { display:grid; gap:4px; padding:6px 10px; border-left:1px solid var(--chat-border); }
+.canvas-run-stage > small { color:var(--chat-muted); }
+.canvas-run-task { display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between; font-size:13px; }
+#studio .canvas-run-task button { padding:3px 6px; font-size:12px; }

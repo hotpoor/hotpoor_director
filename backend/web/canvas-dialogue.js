@@ -2,7 +2,8 @@
   'use strict';
 
   window.createCanvasDialogue = ({request, esc, uid, date, changed, showDocuments, usePrompt,
-    generationContext, executeGeneration, requestedModel, modelPreference, switchMediaModel}) => {
+    generationContext, executeGeneration, executeRunTask, generationJobs, canRunGeneration, generationBusy,
+    requestedModel, modelPreference, switchMediaModel}) => {
     const $ = selector => document.querySelector(selector);
     const form = $('#canvas-dialogue-form');
     const question = $('#canvas-dialogue-question');
@@ -110,7 +111,15 @@
         answerMarkup.clear();
         current.oldestPack = null;
       }
-      for (const turn of body.turns) current.turns.set(turn.id, turn);
+      for (const turn of body.turns) {
+        current.turns.set(turn.id, turn);
+        const id = turn.generation_plan?.run_id;
+        if (!id) continue;
+        const auto = current.automaticGeneration.has(turn.id);
+        const selections = current.automaticGeneration.get(turn.id);
+        current.automaticGeneration.delete(turn.id);
+        if (!current.runs.has(id) || auto) void discoverRun(current, id, auto, selections);
+      }
       if (!earlier) {
         for (const turn of body.turns) {
           if (turn.status === 'running' || !current.automaticGeneration.has(turn.id)) continue;
@@ -187,6 +196,202 @@
     function generationRequests(turn) {
       const plan = turn.generation_plan;
       return plan.images || [{request_id: turn.id, prompt: plan.prompt}];
+    }
+
+    const failedJob = job => ['failed', 'cancelled'].includes(job?.body.status);
+
+    function runProgress(run, jobs) {
+      const tasks = run.stages.flat();
+      const completed = tasks.filter(task => jobs.get(task.request_id)?.body.status === 'completed').length;
+      const index = run.stages.findIndex(stage => stage.some(task => jobs.get(task.request_id)?.body.status !== 'completed'));
+      const stage = run.stages[index] || [];
+      const failed = stage.some(task => failedJob(jobs.get(task.request_id)));
+      const review = run.state === 'running' && run.pause_between_stages && index > run.through_stage;
+      return {completed, index, failed, review, next: stage.find(task => !jobs.has(task.request_id))};
+    }
+
+    function runUrl(current, id = '') {
+      return `/api/projects/${current.projectId}/generation-runs${id ? '/' + id : ''}`;
+    }
+
+    async function loadActiveRuns(current) {
+      try {
+        const {runs} = await request(runUrl(current));
+        if (scope !== current) return;
+        for (const {id, run} of runs) rememberRun(current, id, run);
+        changed();
+        scheduleRuns(current);
+      } catch (error) {
+        if (scope === current && !status.textContent) status.textContent = error.message;
+      }
+    }
+
+    function rememberRun(current, id, run) {
+      if (run.revision >= (current.runs.get(id)?.revision ?? 0)) current.runs.set(id, run);
+    }
+
+    function updateRun(current, id, run) {
+      if (scope !== current) return;
+      rememberRun(current, id, run);
+      changed();
+      scheduleRuns(current);
+    }
+
+    async function readRun(current, id) {
+      try {
+        const run = await request(runUrl(current, id));
+        updateRun(current, id, run);
+        return run;
+      } catch (error) {
+        if (scope === current) {
+          current.runErrors.set(id, error.message);
+          changed();
+        }
+      }
+    }
+
+    async function changeRun(current, id, action, data = {}) {
+      const run = current.runs.get(id);
+      if (!run || scope !== current || current.runControls.has(id)) return;
+      current.runControls.add(id);
+      changed();
+      try {
+        const updated = await request(runUrl(current, id), {revision: run.revision, action, ...data});
+        current.runErrors.delete(id);
+        updateRun(current, id, updated);
+      } catch (error) {
+        if (error.status === 409) await readRun(current, id);
+        current.runErrors.set(id, error.message);
+      } finally {
+        current.runControls.delete(id);
+        if (scope === current) {
+          changed();
+          scheduleRuns(current);
+        }
+      }
+    }
+
+    async function discoverRun(current, id, auto, selections) {
+      if (current.runLoads.has(id)) return;
+      current.runLoads.add(id);
+      try {
+        const run = await readRun(current, id);
+        if (run?.state === 'ready' && auto) await changeRun(current, id, 'resume', {selections});
+      } finally {
+        current.runLoads.delete(id);
+      }
+    }
+
+    function scheduleRuns(current, delay = 0) {
+      if (scope !== current || current.dispatching || current.runTimer) return;
+      current.runTimer = setTimeout(() => {
+        current.runTimer = null;
+        void advanceRun(current);
+      }, delay);
+    }
+
+    async function advanceRun(current) {
+      if (scope !== current || current.dispatching || !canRunGeneration()) return;
+      const jobs = generationJobs();
+      for (const [id, run] of current.runs) {
+        if (run.state !== 'running' || current.runControls.has(id) || current.runErrors.has(id)) continue;
+        const {next, failed, review} = runProgress(run, jobs);
+        if (!next || failed || review) continue;
+        if (generationBusy()) {
+          scheduleRuns(current, 400);
+          return;
+        }
+        current.dispatching = id;
+        changed();
+        try {
+          await executeRunTask(id, run, next, message => {
+            current.runMessage = message;
+            if (scope === current) changed();
+          });
+        } catch (error) {
+          if (scope === current) {
+            const latest = error.status === 409 ? await readRun(current, id) : current.runs.get(id);
+            if (latest?.revision === run.revision) {
+              await changeRun(current, id, 'pause');
+              current.runErrors.set(id, error.message || '提交生成失败');
+            }
+          }
+        } finally {
+          current.dispatching = null;
+          current.runMessage = '';
+          if (scope === current) {
+            changed();
+            scheduleRuns(current);
+          }
+        }
+        return;
+      }
+    }
+
+    async function controlRun(id, action, taskId) {
+      const current = scope, run = current?.runs.get(id);
+      if (!current) return;
+      if (action === 'refresh') {
+        current.runErrors.delete(id);
+        await discoverRun(current, id, false);
+        return;
+      }
+      if (!run) return;
+      if (action === 'edit' || action === 'retry') {
+        const task = run.stages.flat().find(item => item.id === taskId);
+        if (!task) return;
+        const prompt = await window.directorDialogs.prompt('可基于本轮已生成的画面调整提示词。', {
+          title: `${action === 'retry' ? '准备重试' : '编辑提示词'} · ${task.id}`,
+          value: task.prompt, multiline: true, acceptLabel: '保存'
+        });
+        if (prompt === null || scope !== current) return;
+        if (current.runs.get(id)?.revision !== run.revision) {
+          current.runErrors.set(id, '生成流程已变更，请重新编辑');
+          changed();
+          return;
+        }
+        await changeRun(current, id, action, {task: taskId, prompt});
+        return;
+      }
+      const selections = run.selections ?? generationContext('').selections;
+      await changeRun(current, id, action, action === 'resume' ? {selections} : {});
+    }
+
+    function renderRun(turn, canGenerate, jobs) {
+      const id = turn.generation_plan.run_id, run = scope.runs.get(id);
+      const error = scope.runErrors.get(id);
+      const button = (action, label, task = '') => canGenerate
+        ? `<button type="button" class="quiet" data-dialogue-run="${esc(id)}" data-run-action="${action}" data-run-task="${esc(task)}"${scope.runControls.has(id) ? ' disabled' : ''}>${esc(label)}</button>` : '';
+      if (!run) return error ? `<p class="canvas-response-state" data-state="error">${esc(error)}</p>${button('refresh', '重新加载进度')}`
+        : '<p class="canvas-response-state" data-state="pending">正在读取生成进度…</p>';
+      const {completed, index, failed, review} = runProgress(run, jobs);
+      const tasks = run.stages.flat();
+      const done = index === -1;
+      const active = run.state === 'running' && !review && !error;
+      const running = tasks.filter(task => jobs.has(task.request_id) && !failedJob(jobs.get(task.request_id)) &&
+        jobs.get(task.request_id).body.status !== 'completed').length;
+      let label = '待提交';
+      if (done) label = '已完成';
+      else if (failed) label = '有任务失败';
+      else if (review) label = '等待确认下一阶段';
+      else if (run.state === 'paused' || error) label = '已暂停';
+      else if (active) label = `阶段 ${index+1}/${run.stages.length} 生成中`;
+      return `<section class="canvas-generation-run" data-generation-run="${esc(id)}">
+        <div class="canvas-dialogue-turn-actions"><small class="canvas-turn-meta" role="status">${esc(label)} · 已完成 ${completed}/${tasks.length}${running ? ` · 进行中 ${running}` : ''}</small>
+          ${done ? '' : (active ? button('pause', '暂停后续') : (!failed ? button('resume', run.state === 'ready' ? '开始生成' : '继续生成') : ''))}</div>
+        ${error ? `<p class="canvas-response-state" data-state="error">${esc(error)}</p>` : ''}
+        ${scope.dispatching === id && scope.runMessage ? `<p class="canvas-response-state" data-state="pending">${esc(scope.runMessage)}</p>` : ''}
+        ${run.stages.map((stage, ordinal) => `<div class="canvas-run-stage"><small>阶段 ${ordinal+1}</small>
+          ${stage.map(task => {
+            const job = jobs.get(task.request_id);
+            const status = job?.body.status;
+            const caption = !job ? '待提交' : status === 'failed' ? '生成失败' : status === 'cancelled' ? '已停止' : status === 'completed' ? '已完成' : '进行中';
+            const refs = task.references.filter(ref => ref.task).map(ref => `${ref.task} 第 ${ref.output_index+1} 项`);
+            return `<div class="canvas-run-task"><span>${esc(task.id)} · ${caption}${refs.length ? ` · 引用 ${esc(refs.join('、'))}` : ''}</span>
+              ${failedJob(job) ? button('retry', '修改并重试', task.id) : !job && !active ? button('edit', '编辑提示词', task.id) : ''}</div>`;
+          }).join('')}
+        </div>`).join('')}
+      </section>`;
     }
 
     function renderDocuments() {
@@ -391,15 +596,21 @@
       }
     };
 
+    function openProject(projectId) {
+      if (!scope) {
+        scope = {projectId, path: '/api/dialogue/canvas/' + projectId, keys: [], turns: new Map(), documents: [], references: new Set(),
+          revision: 0, automaticGeneration: new Map(), generationProgress: new Map(), runs: new Map(),
+          runControls: new Set(), runLoads: new Set(), runErrors: new Map()};
+        controls();
+      }
+      return scope;
+    }
+
     return {
+      openProject(projectId) { void loadActiveRuns(openProject(projectId)); },
       async open(projectId) {
         visible = true;
-        if (!scope) {
-          scope = {path: '/api/dialogue/canvas/' + projectId, keys: [], turns: new Map(), documents: [], references: new Set(),
-            revision: 0, automaticGeneration: new Map(), generationProgress: new Map()};
-          controls();
-        }
-        const current = scope;
+        const current = openProject(projectId);
         await loadConversation(current);
         if (scope === current && !form.hidden) loadModels();
       },
@@ -407,6 +618,7 @@
       reset() {
         visible = false;
         clearTimeout(timer);
+        clearTimeout(scope?.runTimer);
         scope = null;
         status.textContent = docStatus.textContent = question.value = '';
         packSize.value = 50;
@@ -429,12 +641,17 @@
       },
       earlier: () => scope?.older,
       history(canGenerate, jobs) {
-        return [...(scope?.turns.values() || [])].map(turn => {
+        if (!scope) return [];
+        const runIds = new Set();
+        const turns = [...scope.turns.values()].map(turn => {
           const id = esc(turn.id);
           const phase = turn.phase === 'summarizing' ? turn.summary_progress || '正在总结历史…' : '正在回答…';
           const state = turn.status === 'running' ? 'pending' : 'error';
           let generation = '';
-          if (turn.generation_plan) {
+          if (turn.generation_plan?.run_id) {
+            runIds.add(turn.generation_plan.run_id);
+            generation = renderRun(turn, canGenerate, jobs);
+          } else if (turn.generation_plan) {
             const progress = scope.generationProgress.get(turn.id);
             const requests = generationRequests(turn);
             const submitted = requests.filter(item => jobs.has(item.request_id)).length;
@@ -458,7 +675,9 @@
             });
             answerMarkup.set(turn.id, answer);
           }
-          return {time: turn.created_at, images: turn.generation_plan?.images, markup: `<article class="canvas-dialogue-turn" data-dialogue-turn="${id}">
+          const run = scope.runs.get(turn.generation_plan?.run_id);
+          const images = run?.stages.flat() || turn.generation_plan?.images;
+          return {time: turn.created_at, images, markup: `<article class="canvas-dialogue-turn" data-dialogue-turn="${id}">
             <p class="generation-chat-message">${esc(turn.question)}</p>
             ${turn.documents?.length ? `<div class="canvas-turn-refs" aria-label="本轮引用文档">${turn.documents.map(doc => `<span title="版本 ${esc(doc.revision)}">${esc(doc.title)}</span>`).join('')}</div>` : ''}
             <small class="canvas-turn-meta" title="${esc(turn.key_name)}"><strong class="canvas-turn-model">${esc(turn.model)}</strong><time>${date(turn.created_at)}</time></small>
@@ -468,10 +687,21 @@
               `<p class="canvas-response-state" data-state="${state}" role="status">${esc(turn.error || phase)}</p>`)}
           </article>`};
         });
+        for (const [id, run] of scope.runs) {
+          if (runIds.has(id)) continue;
+          turns.push({time: run.created_at, images: run.stages.flat(), markup: `
+            <article class="canvas-dialogue-turn" data-dialogue-turn="${esc(id)}">
+              <p class="generation-chat-message">${esc(run.question || '分阶段生成')}</p>
+              ${renderRun({generation_plan: {run_id: id}}, canGenerate, jobs)}
+            </article>`});
+        }
+        return turns;
       },
       loadOlder,
       startDocument,
       generationRequests,
+      controlRun,
+      jobsChanged: () => scope && scheduleRuns(scope),
       submitGeneration: id => scope && runGeneration(scope, scope.turns.get(id)),
       turn: id => scope?.turns.get(id)
     };

@@ -8,10 +8,10 @@
       dialog.className = 'director-message-dialog';
       dialog.setAttribute('aria-labelledby', 'director-message-title');
       dialog.setAttribute('aria-describedby', 'director-message-body');
-      dialog.innerHTML = '<form method="dialog"><h2 id="director-message-title"></h2><p id="director-message-body"></p><input aria-label="输入内容" hidden><div class="director-message-actions"><button type="button" class="quiet" data-cancel>取消</button><button type="submit" data-accept>确定</button></div></form>';
+      dialog.innerHTML = '<form method="dialog"><h2 id="director-message-title"></h2><p id="director-message-body"></p><input aria-label="输入内容" hidden><textarea aria-label="输入内容" rows="6" maxlength="12000" hidden></textarea><div class="director-message-actions"><button type="button" class="quiet" data-cancel>取消</button><button type="submit" data-accept>确定</button></div></form>';
       dialog.querySelector('h2').textContent = options.title || (kind === 'confirm' ? '确认操作' : kind === 'prompt' ? '请输入' : '提示');
       dialog.querySelector('p').textContent = String(message ?? '');
-      const input = dialog.querySelector('input');
+      const input = dialog.querySelector(options.multiline ? 'textarea' : 'input');
       input.hidden = kind !== 'prompt';
       input.value = options.value ?? '';
       const cancel = dialog.querySelector('[data-cancel]');

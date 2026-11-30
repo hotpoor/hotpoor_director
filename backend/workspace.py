@@ -380,6 +380,7 @@ def workspace_routes():
     from backend.dialogue import (CanvasDialogueHandler, DialogueModelsHandler, DialoguesHandler, DialogueHandler,
                                   DialogueCategoriesHandler, DialogueCategoryHandler)
     from backend.canvas_documents import CanvasDocumentsHandler, CanvasDocumentHandler
+    from backend.canvas_generation_runs import CanvasGenerationRunHandler
     from backend.editing import handler_class, socket_class
     EditingHandler = handler_class()
     from backend.management import ManagementSettingsHandler, ManagementTestHandler, ManagementReportHandler
@@ -436,6 +437,7 @@ def workspace_routes():
         (r'/api/generations/([0-9a-f]{32})/cost', InferenceCostHandler),
         (r'/api/projects/([0-9a-f]{32})/queue-order', QueueOrderHandler),
         (r'/api/models', ModelsHandler), (r'/api/projects/([0-9a-f]{32})/generate', GenerateHandler),
+        (r'/api/projects/([0-9a-f]{32})/generation-runs(?:/([0-9a-f]{32}))?', CanvasGenerationRunHandler),
         (r'/api/projects/([0-9a-f]{32})/history', HistoryHandler),
         (r'/api/projects/([0-9a-f]{32})/cost-import', InferenceCostImportHandler),
         (r'/api/outputs/([0-9a-f]{32})/(\d+)(?:/(poster))?', OutputHandler),

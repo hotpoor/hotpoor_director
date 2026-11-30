@@ -47,6 +47,16 @@ async def fake_api(key,path,data=None):
             f'批量测试 {index:02d} · 独立 2:3 竖版角色卡' for index in range(1, 9)]}
         return {'status': 'completed', 'output': [
             {'type': 'function_call', 'name': 'generate_media', 'arguments': json.dumps(arguments)}]}
+    if path == '/v1/responses' and data['input'][-1]['content'].startswith('先同时生成三张流程测试图'):
+        assert key == fake_key
+        tool = next(tool for tool in data['tools'] if tool['name'] == 'generate_media_stages')
+        assert tool['parameters']['properties']['stages']['items']['type'] == 'array'
+        def task(task_id, refs):
+            return {'id': task_id, 'model': 'preferred_image', 'prompt': f'流程测试 {task_id}', 'references': refs}
+        arguments = {'stages': [[task(name, []) for name in ('A', 'B', 'C')],
+                     [task('D', ['B:0'])], [{**task('E', ['D:0']), 'model': 'z-image-turbo'}]], 'pause_between_stages': True}
+        return {'status': 'completed', 'output': [
+            {'type': 'function_call', 'name': tool['name'], 'arguments': json.dumps(arguments)}]}
     if path == '/v1/chat/completions':
         assert key == 'second-ui-key-not-real' and data['model'] == 'fixture-canvas-chat'
         messages = data['messages']
@@ -54,7 +64,7 @@ async def fake_api(key,path,data=None):
         if question.startswith(('帮我用 Seedream 5.5 EP', '生成一张兔子测试图', '生成一段兔子测试视频',
                                 '帮我用 dreamina-seedance-2-0-260128-max')):
             function = data['tools'][0]['function']
-            assert function['name'] == 'generate_media' and len(data['tools']) == 1
+            assert {tool['function']['name'] for tool in data['tools']} == {'generate_media', 'generate_media_stages'}
             options = function['parameters']['properties']['model']['enum']
             references = []
             if question.startswith('帮我用 Seedream 5.5 EP'):
@@ -80,6 +90,10 @@ async def fake_api(key,path,data=None):
         return {'choices': [{'message': {'content': '  继续生成\n保留原始换行  '}}]}
     if data is None and path.startswith('/v2/video/tasks?'):return {'tasks':[]}
     if path=='/v1/images/generations':
+        if data['prompt'] in ('流程测试 A', '流程测试 B', '流程测试 C'):
+            await asyncio.sleep(3)
+        if data['prompt'].startswith('流程测试 D'):
+            assert data['image'] == ['https://fixture.example/workflow-reference.png']
         if data.get('prompt') == '  直接生成\n原始提示词  ':
             await asyncio.sleep(2)
         if data.get('model') == 'dola-seedream-5-5-261028-ep' and data.get('prompt', '').strip().startswith('保持上一张的构图'):
@@ -150,4 +164,46 @@ async def fake_public(*args):pass
 cloud_storage.verify_public=fake_public
 async def fake_read_cloud_image(body):return (Path(__file__).resolve().parent.parent/'assets/icon.png').read_bytes()
 cloud_storage.read_cloud_image=fake_read_cloud_image
+if os.environ.get('DIRECTOR_TEST_STAGED_COMFY') == '1':
+    from urllib.parse import urlsplit
+    from backend import generation
+    from backend.progress import ProgressTracker
+
+    local_results = {}
+    async def fake_comfy(url, path, data=None):
+        if path == '/system_stats':
+            return {}
+        if path == '/queue':
+            return {'queue_running': [], 'queue_pending': []}
+        if path == '/director/queue-capabilities':
+            return {'reorder': False}
+        if path == '/prompt':
+            graph = data['prompt']
+            assert graph['4']['inputs']['text'] == '流程测试 E'
+            assert graph['11']['inputs']['image'] == 'workflow-reference.png'
+            job_id = graph['10']['inputs']['filename_prefix'].split('/')[-1]
+            local_results[job_id] = {'status': {'completed': True}, 'outputs': {
+                '10': {'images': [{'filename': job_id + '.png', 'subfolder': 'director', 'type': 'output'}]}}}
+            return {'prompt_id': job_id}
+        if path.startswith('/history/'):
+            prompt_id = path.rsplit('/', 1)[1]
+            return {prompt_id: local_results[prompt_id]}
+        raise AssertionError('Unexpected ComfyUI mock route: ' + path)
+
+    class FakeComfyClient:
+        async def fetch(self, request):
+            path = urlsplit(request.url).path
+            if path == '/upload/image':
+                assert b'\x89PNG' in request.body
+                return SimpleNamespace(body=b'{"name":"workflow-reference.png"}')
+            if path == '/view':
+                return SimpleNamespace(code=200, headers={'Content-Type': 'image/png'}, body=(Path(__file__).resolve().parent.parent/'assets/icon.png').read_bytes())
+            raise AssertionError('Unexpected ComfyUI file route: ' + path)
+
+    async def skip_progress(self, owner):
+        pass
+
+    generation.comfy_at = fake_comfy
+    generation.AsyncHTTPClient = FakeComfyClient
+    ProgressTracker.ensure = skip_progress
 main()

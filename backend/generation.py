@@ -363,6 +363,9 @@ class GenerateHandler(PrivateHandler):
                     model=expected_model, mode=mode, params=p, refs=refs, ref_info={a['block_id']: {'mime': a['body']['mime'], 'name': a['body']['name']} for a in assets}, status='submitting', outputs=[],
                     usage={'tokens': None, 'note': '本地 ComfyUI 未提供 token 用量；不按 token 计费'}, submitted_at=time.time_ns()//1_000_000)
         async with self.jobs.connection() as conn:
+            if 'generation_run_id' in data:
+                from backend.canvas_generation_runs import authorize_submission
+                await authorize_submission(conn, project_id, self.owner, self.user['user_id'], data)
             inserted = await (await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING block_id', (job_id, Jsonb(body)), block_id=job_id)).fetchone()
         if not inserted:
             self.finish(await owned(self.jobs, job_id, self.owner, 'generation'))
