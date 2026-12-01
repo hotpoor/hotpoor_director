@@ -30,7 +30,7 @@ def gateway(service):
     with psycopg.connect(host=pg['host'], port=pg['port'], user=pg['admin_user'], password=pg['admin_password'], dbname='postgres', autocommit=True) as conn:
         conn.execute('CREATE ROLE xialiwei_app')
     import os
-    for migration in ('init.psql', 'auth.psql', 'director.psql', 'director-collaboration.psql'):
+    for migration in ('init.psql', 'auth.psql', 'maps.psql', 'director.psql', 'director-collaboration.psql'):
         subprocess.run([str(config['pg_bin'] / 'psql'), '-h', pg['host'], '-p', str(pg['port']), '-U', pg['admin_user'],
             '-d', 'postgres', '-f', str(API_ROOT / 'sql' / migration)], env={**os.environ, 'PGPASSWORD': pg['admin_password']},
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
@@ -538,6 +538,209 @@ def test_cloud_stage_controls_require_canvas_and_actor_access(gateway):
     assert client.post(membership, json={**access, 'can_generate': False}).status_code == 200
     login(client, editor)
     assert client.post(path + '/' + run_id, json={'action': 'pause', 'revision': 2}).status_code == 403
+
+
+@pytest.mark.parametrize('registration', ['password', 'verification_code'])
+def test_pending_editor_invites_activate_only_after_verification(gateway, registration):
+    from urllib.parse import parse_qs, urlsplit
+
+    client, app, users = gateway
+    prefix = '/hotpoor/director'
+    login(client, users[0])
+    project = client.post(prefix + '/api/projects', json={'title': '待验证的编辑成员'})
+    assert project.status_code == 200, project.text
+    project_id = project.json()['block_id']
+    project_path = prefix + '/api/projects/' + project_id
+    collaboration = prefix + '/api/collaboration/' + project_id
+    members_path = collaboration + '/members'
+    emails = [f'director-invite-{uuid.uuid4().hex}@example.com' for _ in range(2)]
+
+    assert client.post(members_path, json={'login': 'malformed', 'role': 'editor'}).status_code == 400
+    assert client.post(members_path, json={'login': emails[0], 'role': 'viewer', 'can_generate': True}).status_code == 400
+    invite = client.post(members_path, json={'login': '  ' + emails[0].upper() + '  ', 'role': 'viewer'})
+    assert invite.status_code == 200, invite.text
+    assert invite.json()['pending'] is True
+    invitation_id = invite.json()['invitation_id']
+    edit = client.post(members_path, json={'login': emails[0], 'role': 'editor', 'can_generate': True})
+    assert edit.json()['invitation_id'] == invitation_id
+    revoked = client.post(members_path, json={'login': emails[1], 'role': 'editor'}).json()['invitation_id']
+    assert client.post(collaboration + '/invitations/' + revoked, json={}).status_code == 200
+    listing = client.get(members_path).json()
+    assert listing['members'] == []
+    assert [(i['id'], i['login'], i['role'], i['can_generate']) for i in listing['invitations']] == [
+        (invitation_id, 'email:' + emails[0], 'editor', True),
+    ]
+    team_path = prefix + '/api/team'
+    team_invite = client.post(team_path + '/members', json={'login': emails[0]})
+    assert team_invite.status_code == 200 and team_invite.json()['pending'] is True
+
+    login(client, users[1])
+    assert client.get(project_path).status_code == 404
+    client.cookies.clear()
+    deep_link = prefix + '?project=' + project_id
+    landing = client.get(deep_link, follow_redirects=False)
+    assert landing.status_code == 303
+    assert parse_qs(urlsplit(landing.headers['location']).query)['next'] == [deep_link]
+
+    def register(address):
+        challenge = uuid.uuid4().hex
+        code = '123456'
+        purpose = 'register' if registration == 'password' else 'login'
+        with app.db() as conn:
+            assert conn.execute('SELECT 1 FROM index_login WHERE login=%s', ('email:' + address,)).fetchone() is None
+            conn.execute('INSERT INTO email_challenges(challenge_id,login,code_hash,expires_at,purpose) VALUES(%s,%s,%s,%s,%s)',
+                         (challenge, 'email:' + address, app.digest(challenge + ':' + code), app.now() + 60000, purpose))
+        response = client.post('/v1/auth/password/register', json={
+            'email': address, 'password': 'verified-test-password', 'challenge_id': challenge, 'code': code,
+        }) if registration == 'password' else client.post('/v1/auth/email/verify', json={'challenge_id': challenge, 'code': code})
+        assert response.status_code in (200, 201), response.text
+        user = response.json()
+        if registration == 'verification_code':
+            login(client, {'token': user['access_token']})
+        return user['user_id']
+
+    register(emails[1])
+    assert client.get(project_path).status_code == 404
+    assert client.get(team_path).json()['teams'] == []
+    invited_user = register(emails[0])
+    assert client.get(team_path).json()['teams'] == [{'owner_id': users[0]['user_id'], 'login': users[0]['login']}]
+    assert client.get(deep_link, follow_redirects=False).status_code == 200
+    canvas = client.get(project_path).json()
+    assert canvas['permission'] == {'role': 'editor', 'can_generate': True}
+    assert any(p['block_id'] == project_id for p in client.get(prefix + '/api/projects').json()['projects'])
+    canvas['body']['title'] = '新注册成员已编辑'
+    assert client.post(project_path, json=canvas['body']).status_code == 200
+
+    login(client, users[0])
+    listing = client.get(members_path).json()
+    assert listing['invitations'] == []
+    assert [m['user_id'] for m in listing['members']] == [invited_user]
+    # A revoke issued from a stale list still removes the just-activated invitation.
+    assert client.post(collaboration + '/invitations/' + invitation_id, json={}).status_code == 200
+    assert client.get(members_path).json()['members'] == []
+
+
+def test_team_resources_use_owner_credentials_without_granting_project_access(gateway, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    import director
+    from backend import cloud_storage, inference, management
+
+    client, _, (owner, member) = gateway
+    base = '/hotpoor/director/api/'
+    model_id = 'si:dreamina-seedance-2-0-260128-max'
+    remote_model = inference.BY_ID[model_id]['remote_model']
+    card_id = uuid.uuid4().hex
+    login(client, owner)
+    private_id = client.post(base + 'projects', json={'title': '团队主账号的私有项目'}).json()['block_id']
+    owner_settings = director.runtime.apps[owner['user_id']]['app'].settings
+    owner_config = owner_settings['config']
+    inference.save_keys(owner_config, {'active_key_id': 'team-application', 'keys': [
+        {'id': 'team-application', 'name': '团队应用 AK', 'api_key': 'fixture-team-application-secret',
+         'models': [{'id': remote_model, 'type': 'video'}, {'id': 'gpt-6-astra', 'type': 'llm'}]},
+    ]})
+    management.save_keys(owner_config, {'active_key_id': 'team-management', 'keys': [
+        {'id': 'team-management', 'name': '团队管理 AK', 'api_key': 'fixture-team-management-secret', 'organization_id': 'team-org'},
+    ]}, management.FILE)
+    profile = cloud_storage.normalize({'provider': 'qiniu', 'bucket_name': 'team-bucket', 'region': 'z0',
+        'domain': 'https://cdn.example.com', 'access_mode': 'private', 'access_key_id': 'fixture-team-storage',
+        'access_key_secret': 'fixture-team-storage-secret', 'name': '团队云存储'})
+    cloud_storage.save(owner_config, {'active_profile_id': 'team-storage', 'profiles': {'team-storage': profile}})
+
+    login(client, member)
+    project = client.post(base + 'projects', json={'title': '成员的私有项目', 'canvas': {'viewport': {'x': 0, 'y': 0, 'zoom': 1},
+        'cards': [{'id': card_id, 'type': 'video', 'mode': 'text', 'x': 0, 'y': 0, 'w': 500, 'h': 600}]}})
+    assert project.status_code == 200, project.text
+    project_id = project.json()['block_id']
+    route = base + 'projects/' + project_id
+    headers = {'X-Director-Team': owner['user_id']}
+    assert client.get(route + '/models', headers=headers).status_code == 403
+
+    login(client, owner)
+    added = client.post(base + 'team/members', json={'login': member['login']})
+    assert added.status_code == 200 and added.json()['pending'] is False, added.text
+    membership_id = added.json()['id']
+    login(client, member)
+    assert client.get(base + 'team').json()['teams'] == [{'owner_id': owner['user_id'], 'login': owner['login']}]
+    assert client.get(base + 'projects/' + private_id, headers=headers).status_code == 404
+    assert client.get(route + '/models', headers=headers).json()['inference_credentials']['keys'][0]['id'] == 'team-application'
+    assert client.get(base + 'dialogue/models', headers=headers).json()['keys'][0]['id'] == 'team-application'
+    assert 'team-application' not in client.get(base + 'settings/service-inference', headers=headers).text
+    assert client.post(base + 'settings/service-inference', headers=headers,
+                       json={'action': 'reveal', 'id': 'team-application'}).status_code == 404
+    assert client.post(base + 'settings/service-inference/management', headers=headers,
+                       json={'action': 'reveal', 'id': 'team-management'}).status_code == 404
+
+    report_api = AsyncMock(side_effect=[{'totalCostUsd': '1.50'}, {'breakdown': []}, {'rows': []}])
+    monkeypatch.setattr(management, 'api', report_api)
+    report = client.get(route + '/resources/report?period=7d', headers=headers)
+    assert report.status_code == 200 and report.json()['total_cost_usd'] == '1.50', report.text
+    assert {call.args[0] for call in report_api.await_args_list} == {'fixture-team-management-secret'}
+    assert 'secret' not in report.text
+
+    sign = Mock(return_value={'token': 'short-lived-upload'})
+    monkeypatch.setattr(cloud_storage, 'sign_upload', sign)
+    grant = client.post(base + 'storage/uploads', headers=headers, json={
+        'name': '素材.png', 'mime': 'image/png', 'size': 10, 'md5': '3'*32, 'project_id': project_id,
+    })
+    assert grant.status_code == 200 and 'secret' not in grant.text, grant.text
+    assert sign.call_args.args[0]['bucket_name'] == 'team-bucket'
+    assert project_id in sign.call_args.args[1]
+
+    launch = Mock()
+    monkeypatch.setattr(owner_settings['inference_manager'], 'launch', launch)
+    payload = {'request_id': uuid.uuid4().hex, 'card_id': card_id, 'model': model_id, 'mode': 'text', 'prompt': '团队生成'}
+    generated = client.post(route + '/generate', headers=headers, json=payload)
+    assert generated.status_code == 200 and 'secret' not in generated.text, generated.text
+    job = generated.json()['body']
+    assert job['owner_id'] == job['created_by']['user_id'] == member['user_id']
+    assert job['credential_owner'] == job['storage_owner'] == owner['user_id']
+    assert job['credential_id'] == 'team-application' and job['storage_profile_id'] == 'team-storage'
+    launch.assert_called_once()
+
+    login(client, owner)
+    assert client.post(base + 'team/members/' + membership_id, json={}).status_code == 200
+    login(client, member)
+    assert client.get(base + 'team').json()['teams'] == []
+    assert client.get(route + '/models', headers=headers).status_code == 403
+    assert client.post(route + '/generate', headers=headers, json={**payload, 'request_id': uuid.uuid4().hex}).status_code == 403
+    assert client.get(route).status_code == 200
+
+
+def test_team_invitation_email_delivery_retries_without_duplicate_mail(gateway, monkeypatch):
+    from unittest.mock import Mock
+    from urllib.parse import parse_qs, urlsplit
+
+    client, app, (owner, existing_member) = gateway
+    team = '/hotpoor/director/api/team'
+    email = f'director-mail-{uuid.uuid4().hex}@example.com'
+    delivery = Mock(side_effect=[OSError('temporary SMTP failure'), None])
+    monkeypatch.setenv('SMTP_FROM', 'Director <accounts@example.com>')
+    monkeypatch.setattr(app, 'send_mail', delivery)
+    login(client, owner)
+    invite = client.post(team + '/members', json={'login': email})
+    assert invite.status_code == 200, invite.text
+    assert invite.json()['pending'] is True and invite.json()['email_status'] == 'failed'
+    member_id = invite.json()['id']
+    assert next(member for member in client.get(team).json()['members'] if member['id'] == member_id)['email_status'] == 'failed'
+
+    resend = client.post(team + '/members/' + member_id + '/resend', json={})
+    assert resend.status_code == 200 and resend.json()['email_status'] == 'sent'
+    message = delivery.call_args.args[0]
+    assert str(message['To']) == email
+    body = message.get_body(preferencelist=('plain',)).get_content()
+    assert owner['login'][6:] in body and '验证完成后，团队共享权限会自动生效' in body
+    url = 'https://api.xialiwei.com/hotpoor/director?team=' + owner['user_id']
+    assert url in body and url in message.get_body(preferencelist=('html',)).get_content()
+    assert client.post(team + '/members', json={'login': email}).json()['email_status'] == 'sent'
+    assert client.post(team + '/members/' + member_id + '/resend', json={}).json()['email_status'] == 'sent'
+    assert client.post(team + '/members', json={'login': existing_member['login']}).json()['email_status'] == 'not_required'
+    assert delivery.call_count == 2
+    login(client, existing_member)
+    assert client.post(team + '/members/' + member_id + '/resend', json={}).status_code == 404
+    client.cookies.clear()
+    landing = client.get(url, follow_redirects=False)
+    assert landing.status_code == 303
+    assert parse_qs(urlsplit(landing.headers['location']).query)['next'] == ['/hotpoor/director?team=' + owner['user_id']]
 
 
 def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):

@@ -397,8 +397,9 @@ async def complete(pool, owner, conversation_id, pack_id, turn_id, key, model, m
 class DialogueModelsHandler(PrivateHandler):
     async def get(self):
         refresh = self.get_query_argument('refresh', '') == '1'
-        async with self.settings['inference_manager'].lock:
-            value = inference.load_keys(self.settings['config'])
+        resources = self.team_resources or self.settings
+        async with resources['inference_manager'].lock:
+            value = inference.load_keys(resources['config'])
             errors = []
             for profile in value['keys']:
                 if profile['id'] not in inference.enabled_ids(value):
@@ -410,7 +411,7 @@ class DialogueModelsHandler(PrivateHandler):
                         errors.append({'key_id': profile['id'], 'message': str(error)})
                         # A failed live refresh must not advertise stale availability.
                         profile['models'] = None
-            inference.save_keys(self.settings['config'], value)
+            inference.save_keys(resources['config'], value)
         self.finish({'keys': [{'id': p['id'], 'name': p['name'], 'models': language_models(p.get('models'))}
                               for p in value['keys'] if p['id'] in inference.enabled_ids(value)], 'errors': errors})
 
@@ -591,8 +592,11 @@ class DialogueHandler(PrivateHandler):
             if duplicates:
                 self.finish(await view_row(conn, row, self.owner))
                 return
-        async with self.settings['inference_manager'].lock:
-            value = inference.load_keys(self.settings['config'])
+        resources = self.team_resources or self.settings
+        if self.team_resources and data.get('mode') == 'agent':
+            raise HTTPError(400, reason='团队应用 AK 支持普通对话')
+        async with resources['inference_manager'].lock:
+            value = inference.load_keys(resources['config'])
             profile = inference.key_profile(value, data.get('credential_id', ''))
             if not profile or profile['id'] not in inference.enabled_ids(value):
                 raise HTTPError(400, reason='请选择已启用的 AK')
@@ -600,7 +604,7 @@ class DialogueHandler(PrivateHandler):
                 await inference.refresh_profile(profile)
             except inference.ProviderError as error:
                 raise HTTPError(502, reason=str(error)) from None
-            inference.save_keys(self.settings['config'], value)
+            inference.save_keys(resources['config'], value)
             model = data.get('model')
             selected = next((item for item in language_models(profile['models']) if item['id'] == model), None)
             if selected is None:

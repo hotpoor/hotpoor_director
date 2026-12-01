@@ -2,18 +2,152 @@
   'use strict';
   const $=s=>document.querySelector(s), base='/hotpoor/director/api';
   const originalFetch=window.fetch.bind(window);
+  let teamOwner = '';
   window.fetch=(input,options={})=>{
     const url=new URL(typeof input==='string'?input:input.url,location.href),project=window.directorStudio?.currentProject();
     if(window.directorCloud&&project&&url.origin===location.origin&&url.pathname.startsWith(base+'/')&&!/^\/(settings|models|collaboration)(\/|$)/.test(url.pathname.slice(base.length))&&url.pathname!==base+'/projects'){
       const headers=new Headers(options.headers||input.headers);headers.set('X-Director-Project',project.block_id);options={...options,headers};
+    }
+    if (teamOwner && window.directorCloud && !window.directorPublicShare && url.origin===location.origin && url.pathname.startsWith(base+'/')) {
+      const path = url.pathname.slice(base.length+1);
+      const method = options.method || input.method || 'GET';
+      const usesTeam = method === 'GET'
+        ? /^(?:models|dialogue\/models|projects\/[0-9a-f]{32}\/(?:models|resources\/report))$/.test(path)
+        : method === 'POST' && /^(?:storage\/uploads|projects\/[0-9a-f]{32}\/generate|generations\/[0-9a-f]{32}\/cost|dialogue\/(?:canvas|conversations)\/[0-9a-f]{32})$/.test(path);
+      if (usesTeam) {
+        const headers = new Headers(options.headers || input.headers);
+        headers.set('X-Director-Team', teamOwner);
+        options = {...options, headers};
+      }
     }
     if(window.directorPublicShare&&url.origin===location.origin&&url.pathname.startsWith(base+'/')){const headers=new Headers(options.headers||input.headers);headers.set('X-Director-Share',window.directorPublicShare);options={...options,headers};}
     return originalFetch(input,options);
   };
   const labels={owner:'所有者',admin:'管理员',editor:'可编辑',commenter:'可评论',viewer:'只读'};
   const text=(tag,value)=>{const e=document.createElement(tag);e.textContent=value;return e;};
+  const teamButton = text('button', '团队共享');
+  teamButton.id = 'open-resource-team';
+  teamButton.type = 'button';
+  teamButton.className = 'quiet';
+  teamButton.hidden = true;
+  $('#open-storage-settings').after(teamButton);
+  const teamDialog = document.createElement('dialog');
+  teamDialog.id = 'resource-team-dialog';
+  teamDialog.innerHTML = `<div class="dialog-heading"><h2>团队共享</h2><button type="button" class="quiet" id="resource-team-close" aria-label="关闭">✕</button></div>
+    <h3>资源来源</h3><div id="resource-team-sources" class="sync-actions"></div>
+    <h3>我的团队成员</h3><p>成员可以使用你已启用的应用 AK、管理 AK 和当前云存储。未注册的成员使用受邀邮箱完成验证后即可加入。</p>
+    <form id="resource-team-invite"><label>成员邮箱<input name="login" type="email" required maxlength="320"></label><button>添加成员</button></form>
+    <div id="resource-team-members"></div><p id="resource-team-message" role="status"></p>`;
+  $('#studio').append(teamDialog);
+  async function teamApi(path = '', body) {
+    const response = await fetch(base+'/team'+path, body === undefined ? undefined : {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.detail || '团队操作失败');
+    return result;
+  }
+  let teamBusy = false;
+  async function teamWork(action) {
+    if (teamBusy) return;
+    const status = $('#resource-team-message');
+    teamBusy = true;
+    status.textContent = '正在处理…';
+    try {status.textContent = await action() || '';}
+    catch (error) {status.textContent = error.message;}
+    finally {teamBusy = false;}
+  }
+  function teamSource(label, id) {
+    const selected = id === teamOwner;
+    const button = text('button', selected ? label+' · 使用中' : label);
+    button.type = 'button';
+    button.className = 'quiet';
+    button.disabled = selected;
+    button.onclick = () => teamWork(async () => {
+      const previous = teamOwner;
+      teamOwner = id;
+      try {await window.directorStudio.refreshModels();}
+      catch (error) {teamOwner = previous;throw error;}
+      const url = new URL(location.href);
+      if (id) url.searchParams.set('team', id);
+      else url.searchParams.delete('team');
+      history.replaceState(history.state, '', url);
+      await loadTeam();
+      return '已切换到'+label;
+    });
+    return button;
+  }
+  const invitationStatus = {pending: '等待发送邮件', sent: '邀请邮件已发送', failed: '邀请邮件发送失败'};
+  function teamLabel(team) {return team.login.replace(/^email:/, '');}
+  function showTeamSource(source) {teamButton.textContent = source ? '团队共享 · '+teamLabel(source) : '团队共享';}
+  window.directorResourceTeam = {
+    async restore() {
+      const requested = new URL(location.href).searchParams.get('team');
+      if (!requested || window.directorPublicShare) return;
+      try {
+        const {teams} = await teamApi();
+        const source = teams.find(team => team.owner_id === requested);
+        if (source) {
+          teamOwner = requested;
+          showTeamSource(source);
+        }
+      } catch (_) {
+        // Leave the project list available when the team inventory cannot be loaded.
+      }
+    },
+  };
+  async function loadTeam() {
+    const {members, teams} = await teamApi();
+    const source = teams.find(team => team.owner_id === teamOwner);
+    showTeamSource(source);
+    $('#resource-team-sources').replaceChildren(teamSource('我的资源', ''), ...teams.map(team =>
+      teamSource(teamLabel(team), team.owner_id)));
+    $('#resource-team-members').replaceChildren(...members.map(member => {
+      const row = text('p', member.login.replace(/^email:/, '')+(member.pending ? ' · 待验证邮箱' : ' · 已加入'));
+      if (member.pending) {
+        row.append(' · '+(invitationStatus[member.email_status] || invitationStatus.pending));
+        if (member.email_status !== 'sent') {
+          const retry = text('button', '发送邀请邮件');
+          retry.type = 'button';
+          retry.className = 'quiet';
+          retry.onclick = () => teamWork(async () => {
+            const result = await teamApi('/members/'+member.id+'/resend', {});
+            await loadTeam();
+            return invitationStatus[result.email_status] || '成员已加入';
+          });
+          row.append(retry);
+        }
+      }
+      const remove = text('button', member.pending ? '撤销邀请' : '移除成员');
+      remove.className = 'quiet';
+      remove.type = 'button';
+      remove.onclick = () => teamWork(async () => {
+        await teamApi('/members/'+member.id, {});
+        await loadTeam();
+        return '已移除';
+      });
+      row.append(remove);
+      return row;
+    }));
+    if (teamOwner && !source) return '团队共享已失效，请切换到可用的资源来源。';
+    if (!teamOwner && new URL(location.href).searchParams.has('team')) return '邀请尚不可用，请用受邀邮箱完成验证并登录。';
+  }
+  $('#resource-team-invite').onsubmit = event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    teamWork(async () => {
+      const result = await teamApi('/members', {login: form.elements.login.value});
+      form.reset();
+      await loadTeam();
+      if (!result.pending || result.email_status === 'not_required') return '已添加团队成员';
+      return result.email_status === 'failed' ? '邀请已保存。邮件发送失败，可在成员列表重试。' : '邀请邮件已发送，等待对方验证邮箱';
+    });
+  };
+  $('#resource-team-close').onclick = () => teamDialog.close();
+  teamButton.onclick = () => {teamDialog.showModal();teamWork(loadTeam);};
+  window.addEventListener('director-cloud-ready', () => {teamButton.hidden = !!window.directorPublicShare;});
   async function api(path,body){const response=await fetch(base+'/collaboration/'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const result=await response.json();if(!response.ok)throw Error(result.detail||result.error||'操作失败');return result;}
-  const dialog=document.createElement('dialog');dialog.id='collaboration-dialog';dialog.innerHTML=`<div class="dialog-heading"><h2>分享与成员</h2><button class="quiet" id="collaboration-close">✕</button></div><p id="collaboration-role"></p><p>画布编辑成员可以调用所有者为本画布绑定的配置。生成前需要获得生成权限。</p><div class="sync-actions"><button id="collaboration-my-models" class="quiet">我的模型 AK</button><button id="collaboration-my-storage" class="quiet">我的云存储</button></div><section id="collaboration-manage"><h3>邀请成员</h3><form id="collaboration-invite"><label>已注册并验证的邮箱<input name="login" type="email" required></label><label>权限<select name="role"><option value="viewer">只读</option><option value="commenter">可评论</option><option value="editor">可编辑</option><option value="admin">管理员</option></select></label><label><input name="can_generate" type="checkbox">允许发起生成（仅编辑 / 管理员）</label><button>添加 / 更新成员</button></form><div id="collaboration-members"></div><h3>只读分享链接</h3><p>未登录也可打开链接观看，访客不能评论。登录后的评论仍需成员评论权限。撤销或到期会收回通过该链接获得的访问权。</p><form id="collaboration-link"><label>链接名称<input name="label" required maxlength="80" placeholder="例如 客户审阅"></label><label>有效期<select name="duration" required><option value="">请选择</option><option value="7">7 天</option><option value="30">30 天</option><option value="custom">自定义日期</option><option value="never">永不过期</option></select></label><label id="collaboration-date" hidden>到期日期<input name="date" type="date"></label><button>创建只读链接</button></form><p id="collaboration-new-link"></p><div id="collaboration-links"></div></section><p id="collaboration-message" role="status"></p>`;
+  const dialog=document.createElement('dialog');dialog.id='collaboration-dialog';dialog.innerHTML=`<div class="dialog-heading"><h2>分享与成员</h2><button class="quiet" id="collaboration-close">✕</button></div><p id="collaboration-role"></p><p>画布编辑成员可以调用所有者为本画布绑定的配置。生成前需要获得生成权限。</p><div class="sync-actions"><button id="collaboration-my-models" class="quiet">我的模型 AK</button><button id="collaboration-my-storage" class="quiet">我的云存储</button></div><section id="collaboration-manage"><h3>邀请成员</h3><p>对方使用受邀邮箱完成验证后，即可获得所选权限。</p><form id="collaboration-invite"><label>邮箱<input name="login" type="email" required></label><label>权限<select name="role"><option value="viewer">只读</option><option value="commenter">可评论</option><option value="editor">可编辑</option><option value="admin">管理员</option></select></label><label><input name="can_generate" type="checkbox">允许发起生成（仅编辑 / 管理员）</label><button>添加 / 更新成员</button></form><div id="collaboration-members"></div><h3>只读分享链接</h3><p>未登录也可打开链接观看，访客不能评论。登录后的评论仍需成员评论权限。撤销或到期会收回通过该链接获得的访问权。</p><form id="collaboration-link"><label>链接名称<input name="label" required maxlength="80" placeholder="例如 客户审阅"></label><label>有效期<select name="duration" required><option value="">请选择</option><option value="7">7 天</option><option value="30">30 天</option><option value="custom">自定义日期</option><option value="never">永不过期</option></select></label><label id="collaboration-date" hidden>到期日期<input name="date" type="date"></label><button>创建只读链接</button></form><p id="collaboration-new-link"></p><div id="collaboration-links"></div></section><p id="collaboration-message" role="status"></p>`;
   const resources=document.createElement('section');
   resources.className='collaboration-resources-panel';
   resources.innerHTML=`<h3>画布共享资源</h3>
@@ -122,12 +256,64 @@
     resourceForm.hidden=true;
     if(p.role==='owner'){renderResources(await resourceApi());resourceForm.hidden=false;}
     $('#collaboration-manage').hidden=!['owner','admin'].includes(p.role);if($('#collaboration-manage').hidden)return;
-    const members=await api(projectId+'/members');$('#collaboration-members').replaceChildren(...members.members.map(m=>{const row=text('p',m.login+' · '+labels[m.role]+(m.can_generate?' · 允许生成':''));const remove=text('button','移除');remove.className='quiet';remove.onclick=()=>work(async()=>{await api(projectId+'/members/'+m.user_id,{});await load();});row.append(remove);return row;}));
+    const members = await api(project.block_id+'/members');
+    const permissionText = member => labels[member.role]+(member.can_generate?' · 允许生成':'');
+    const memberRows = members.members.map(member => {
+      const row = text('p', member.login+' · '+permissionText(member));
+      const remove = text('button', '移除');
+      remove.className = 'quiet';
+      remove.onclick = () => work(async () => {
+        await api(project.block_id+'/members/'+member.user_id, {});
+        await load();
+      });
+      row.append(remove);
+      return row;
+    });
+    const pendingRows = (members.invitations || []).map(invitation => {
+      const email = invitation.login.replace(/^email:/, '');
+      const row = text('p', email+' · '+permissionText(invitation)+' · 待验证邮箱');
+      const edit = text('button', '编辑权限');
+      const copy = text('button', '复制邀请链接');
+      const revoke = text('button', '撤销邀请');
+      edit.className = copy.className = revoke.className = 'quiet';
+      edit.onclick = () => {
+        const form = $('#collaboration-invite');
+        form.elements.login.value = email;
+        form.elements.role.value = invitation.role;
+        form.elements.can_generate.checked = invitation.can_generate;
+        form.elements.role.focus();
+      };
+      copy.onclick = () => work(async () => {
+        const link = new URL('/hotpoor/director', location.origin);
+        link.searchParams.set('project', project.block_id);
+        await navigator.clipboard.writeText(link.href);
+        return '邀请链接已复制';
+      });
+      revoke.onclick = () => work(async () => {
+        await api(project.block_id+'/invitations/'+invitation.id, {});
+        await load();
+      });
+      row.append(edit, copy, revoke);
+      return row;
+    });
+    $('#collaboration-members').replaceChildren(...memberRows, ...pendingRows);
     const links=await api(projectId+'/links');$('#collaboration-links').replaceChildren(...links.links.map(l=>{const row=text('p',l.label+' · '+(l.revoked_at?'已撤销':l.expires_at===null?'永不过期':new Date(l.expires_at).toLocaleString()));if(!l.revoked_at){const revoke=text('button','撤销');revoke.className='quiet';revoke.onclick=()=>work(async()=>{await api(projectId+'/links/'+l.id,{});await load();});row.append(revoke);}return row;}));
   }
-  let busy=false;async function work(fn){if(busy)return;busy=true;$('#collaboration-message').textContent='正在处理…';try{await fn();$('#collaboration-message').textContent='已完成';}catch(e){$('#collaboration-message').textContent=e.message;}finally{busy=false;}}
+  let busy=false;async function work(fn){if(busy)return;busy=true;$('#collaboration-message').textContent='正在处理…';try{const message=await fn();$('#collaboration-message').textContent=message||'已完成';}catch(e){$('#collaboration-message').textContent=e.message;}finally{busy=false;}}
   button.onclick=()=>{resources.hidden=true;showDialog('share');work(load);};
-  $('#collaboration-invite').onsubmit=e=>{e.preventDefault();const f=e.target;work(async()=>{await api(projectId+'/members',{login:f.elements.login.value,role:f.elements.role.value,can_generate:f.elements.can_generate.checked});await load();});};
+  $('#collaboration-invite').onsubmit = e => {
+    e.preventDefault();
+    const form = e.target;
+    work(async () => {
+      const result = await api(projectId+'/members', {
+        login: form.elements.login.value,
+        role: form.elements.role.value,
+        can_generate: form.elements.can_generate.checked,
+      });
+      await load();
+      if (result.pending) return '邀请已保存，等待对方验证邮箱';
+    });
+  };
   $('#collaboration-link').elements.duration.onchange=e=>{$('#collaboration-date').hidden=e.target.value!=='custom';$('#collaboration-link').elements.date.required=e.target.value==='custom';};
   $('#collaboration-link').onsubmit=e=>{e.preventDefault();const f=e.target;work(async()=>{const duration=f.elements.duration.value;const expires=duration==='never'?null:duration==='custom'?new Date(f.elements.date.value+'T23:59:59.999').getTime():Date.now()+Number(duration)*86400000;const r=await api(projectId+'/links',{label:f.elements.label.value,expires_at:expires});const link=text('a','打开只读分享链接');link.href=location.origin+'/hotpoor/director?share='+encodeURIComponent(r.token);const copy=text('button','复制链接');copy.className='quiet';copy.onclick=()=>work(async()=>{await navigator.clipboard.writeText(link.href);});$('#collaboration-new-link').replaceChildren(link,copy);await load();});};
   function permissions(){if(!window.directorCloud)return;button.hidden=!!window.directorPublicShare;const project=window.directorStudio.currentProject(),p=project?.permission;const edit=!p||['owner','editor','admin'].includes(p.role),comment=edit||p?.role==='commenter',generate=edit&&(!p||p.can_generate);

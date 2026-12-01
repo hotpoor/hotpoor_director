@@ -34,17 +34,32 @@ app.whenReady().then(async()=>{
       window.directorCloud=true;
       window.memberRole='owner';
       window.collabRequests=[];
+      window.pendingInvites=[];
+      window.teamMembers=[];
       window.canvasBindings={};
       const nativeFetch=window.fetch;
       const json=data=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       window.fetch=async(url,options)=>{
         const route=String(url);
+        if(route.endsWith('/api/team'))return json({members:teamMembers,teams:[{owner_id:'d'.repeat(32),login:'email:team-owner@example.com'}]});
+        if(route.endsWith('/api/team/members')){
+          teamMembers=[{id:'e'.repeat(32),login:'email:'+JSON.parse(options.body).login,pending:true,email_status:'failed'}];
+          return json({pending:true,email_status:'failed'});
+        }
+        if(route.endsWith('/api/team/members/'+'e'.repeat(32)+'/resend')){teamMembers[0].email_status='sent';return json({email_status:'sent'});}
+        if(route.endsWith('/api/team/members/'+'e'.repeat(32))){teamMembers=[];return json({ok:true});}
         if(route.includes('/collaboration/')){
           if(options?.method==='POST'){
-            collabRequests.push(JSON.parse(options.body));
+            const body=JSON.parse(options.body);
+            collabRequests.push(body);
+            if(route.endsWith('/members')&&body.login==='member@example.com'){
+              pendingInvites=[{id:'c'.repeat(32),login:'email:'+body.login,role:body.role,can_generate:body.can_generate}];
+              return json({ok:true,pending:true});
+            }
+            if(route.endsWith('/invitations/'+'c'.repeat(32)))pendingInvites=[];
             return json(route.endsWith('/links')?{token:'fixture-readonly-share',id:'a'.repeat(32)}:{ok:true});
           }
-          if(route.endsWith('/members'))return json({members:[{user_id:'b'.repeat(32),login:'editor@example.com',role:'editor',can_generate:true}]});
+          if(route.endsWith('/members'))return json({members:[{user_id:'b'.repeat(32),login:'editor@example.com',role:'editor',can_generate:true}],invitations:pendingInvites});
           if(route.endsWith('/links'))return json({links:[]});
           return json({role:memberRole,can_generate:true});
         }
@@ -60,7 +75,33 @@ app.whenReady().then(async()=>{
       };
       directorStudio.currentProject().permission={role:'owner',can_generate:true};
       window.dispatchEvent(new Event('director-project-opened'));
+      window.dispatchEvent(new Event('director-cloud-ready'));
     `);
+    await js("document.querySelector('#open-resource-team').click()");
+    await wait("document.querySelector('#resource-team-sources').textContent.includes('team-owner@example.com')");
+    await js(`{
+      const form=document.querySelector('#resource-team-invite');
+      form.elements.login.value='future-member@example.com';
+      form.requestSubmit();
+    }`);
+    await wait("document.querySelector('#resource-team-members').textContent.includes('future-member@example.com · 待验证邮箱 · 邀请邮件发送失败')");
+    await js("[...document.querySelectorAll('#resource-team-members button')].find(button=>button.textContent==='发送邀请邮件').click()");
+    await wait("document.querySelector('#resource-team-message').textContent==='邀请邮件已发送'");
+    await js("[...document.querySelectorAll('#resource-team-members button')].find(button=>button.textContent==='撤销邀请').click()");
+    await wait("!document.querySelector('#resource-team-members').textContent.includes('future-member@example.com')");
+    await js("[...document.querySelectorAll('#resource-team-sources button')].find(button=>button.textContent==='team-owner@example.com').click()");
+    await wait("document.querySelector('#open-resource-team').textContent.includes('team-owner@example.com')");
+    await wait("new URL(location.href).searchParams.get('team')==='d'.repeat(32)");
+    await js("[...document.querySelectorAll('#resource-team-sources button')].find(button=>button.textContent==='我的资源').click()");
+    await wait("document.querySelector('#resource-team-message').textContent==='已切换到我的资源'");
+    await js("document.querySelector('#resource-team-close').click()");
+    await js(`(async()=>{
+      const link=new URL(location.href);
+      link.searchParams.set('team','d'.repeat(32));
+      history.replaceState(null,'',link);
+      await directorResourceTeam.restore();
+    })()`);
+    await wait("document.querySelector('#open-resource-team').textContent.includes('team-owner@example.com')");
     await js("document.querySelector('#share-project').click()");await wait("document.querySelector('#collaboration-members').textContent.includes('editor@example.com')");
     await js(`{
       const form=document.querySelector('#collaboration-resources');
@@ -73,9 +114,29 @@ app.whenReady().then(async()=>{
     if(!await js("canvasBindings.management_key_id==='canvas-management' && canvasBindings.storage_profile_id==='canvas-storage'"))throw Error('Canvas resource selections lost');
     await js("var f=document.querySelector('#collaboration-invite');f.elements.login.value='member@example.com';f.elements.role.value='editor';f.elements.can_generate.checked=true;f.querySelector('button').click()");await wait("window.collabRequests.length===1");
     if(!await js("collabRequests[0].role==='editor'&&collabRequests[0].can_generate===true"))throw Error('Member generation permission missing');
+    await wait("document.querySelector('#collaboration-message').textContent==='邀请已保存，等待对方验证邮箱'");
+    await js(`{
+      const row=[...document.querySelectorAll('#collaboration-members p')].find(row=>row.textContent.includes('member@example.com'));
+      if(!row.textContent.includes('待验证邮箱')||!row.textContent.includes('可编辑'))throw Error('Pending editor state missing');
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.inviteLink=text;}}});
+      [...row.querySelectorAll('button')].find(button=>button.textContent==='复制邀请链接').click();
+    }`);
+    await wait(`new URL(window.inviteLink||location.href).pathname==='/hotpoor/director'&&new URL(window.inviteLink).searchParams.get('project')===${JSON.stringify(projectId)}&&document.querySelector('#collaboration-message').textContent==='邀请链接已复制'`);
+    await js(`{
+      const button=[...document.querySelectorAll('#collaboration-members button')].find(button=>button.textContent==='编辑权限');
+      button.click();
+      const form=document.querySelector('#collaboration-invite');
+      if(form.elements.login.value!=='member@example.com'||!form.elements.can_generate.checked)throw Error('Pending invitation edit did not restore its fields');
+      form.elements.role.value='viewer';
+      form.elements.can_generate.checked=false;
+      form.requestSubmit();
+    }`);
+    await wait("pendingInvites[0]?.role==='viewer'&&document.querySelector('#collaboration-message').textContent==='邀请已保存，等待对方验证邮箱'");
+    await js("[...document.querySelectorAll('#collaboration-members button')].find(button=>button.textContent==='撤销邀请').click()");
     await wait("document.querySelector('#collaboration-message').textContent==='已完成'");
+    if(await js("document.querySelector('#collaboration-members').textContent.includes('待验证邮箱')"))throw Error('Revoked invitation remains visible');
     await js("var f=document.querySelector('#collaboration-link');f.elements.label.value='客户审阅';f.elements.duration.value='never';f.querySelector('button').click()");await wait("document.querySelector('#collaboration-new-link a')!==null");
-    if(!await js("collabRequests[1].expires_at===null"))throw Error('Permanent share choice lost');
+    if(!await js("collabRequests.at(-1).expires_at===null"))throw Error('Permanent share choice lost');
     fs.writeFileSync(path.join(directory,'collaboration.png'),(await win.webContents.capturePage()).toPNG());
     await wait("document.querySelector('#collaboration-message').textContent==='已完成'");
     await js(`document.querySelector('#collaboration-close').click();memberRole='editor';

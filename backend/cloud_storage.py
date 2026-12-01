@@ -177,6 +177,8 @@ def generation_storage(handler, bindings):
     profile_id = bindings.get('storage_profile_id') if bindings else None
     if profile_id:
         config = handler.application.settings['config']
+    elif team := getattr(handler, 'team_resources', None):
+        config = team['config']
     storage = load(config)
     selected = profile_id or active_id(storage)
     return config, selected, storage['profiles'].get(selected), bool(profile_id)

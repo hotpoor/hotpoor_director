@@ -252,7 +252,7 @@ class ModelsHandler(PrivateHandler):
         from backend.canvas_resources import load as load_canvas_resources, selected_generation_keys
         from backend.inference import load_keys, keys_view, model_access, enabled_ids
 
-        settings = self.settings
+        settings = self.team_resources or self.settings
         cloud_mode = bool(settings['config'].get('cloud_mode'))
         inventory = CLOUD_MODELS if cloud_mode else MODELS
         key_ids = None

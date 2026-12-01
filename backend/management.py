@@ -129,7 +129,15 @@ class ManagementReportHandler(PrivateHandler):
                 raise tornado.web.HTTPError(403, reason='仅画布编辑成员可查询组织费用')
             shared_id = load_canvas_resources(config, project_id).get('management_key_id')
             if not shared_id:
-                raise tornado.web.HTTPError(400, reason='请联系所有者为画布绑定管理 AK')
+                if not self.team_resources:
+                    raise tornado.web.HTTPError(400, reason='请联系所有者为画布绑定管理 AK')
+                config = self.team_resources['config']
+                team_keys = load(config)
+                enabled = enabled_ids(team_keys)
+                active = team_keys['active_key_id']
+                shared_id = active if active in enabled else next(iter(enabled), None)
+                if not shared_id:
+                    raise tornado.web.HTTPError(400, reason='团队尚未启用管理 AK')
         value = load(config)
         generation_id = self.get_argument('generation_key_id', '')
         if shared_id:

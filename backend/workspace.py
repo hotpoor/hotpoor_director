@@ -128,6 +128,11 @@ class PrivateHandler(BaseHandler):
             return {**settings, 'config': actor['config'], 'inference_manager': actor['manager']}
         return settings
 
+    @property
+    def team_resources(self):
+        team = self.request.headers.get('X-Director-Team')
+        return self.application.settings.get('team_resource_owners', {}).get(team)
+
     def on_finish(self):
         if hasattr(self, '_actor_token'):
             from backend.entities import actor_context

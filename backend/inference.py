@@ -263,7 +263,16 @@ class InferenceSettingsHandler(PrivateHandler):
                 async with self.jobs.connection() as conn:
                     owner_filter = " AND COALESCE(body->>'credential_owner',body->>'owner_id')=%s" if config.get('cloud_owner') else ''
                     params = (PROVIDER,profile['id']) + ((config['cloud_owner'],) if owner_filter else ())
-                    busy=await (await conn.scan("SELECT 1 FROM entities WHERE body->>'provider'=%s AND body->>'status' IN ('submitting','queued','running') AND COALESCE(body->>'credential_id','legacy')=%s" + owner_filter + " LIMIT 1",params)).fetchone()
+                    # Match the cloud active jobs index predicate, then exclude stopping jobs.
+                    result = await conn.scan(
+                        "SELECT 1 FROM entities WHERE body->>'kind'='generation'"
+                        " AND body->>'status' IN ('submitting','queued','running','stopping')"
+                        " AND body->>'status'<>'stopping'"
+                        " AND body->>'provider'=%s AND COALESCE(body->>'credential_id','legacy')=%s"
+                        + owner_filter + " LIMIT 1",
+                        params,
+                    )
+                    busy = await result.fetchone()
                 if busy:raise tornado.web.HTTPError(409,reason='此 Key 仍有生成任务，请完成后再修改密钥或删除；可以切换其他 Key')
             try:
                 if action=='enable':
@@ -328,6 +337,8 @@ class InferenceCostHandler(PrivateHandler):
             if self.collaboration_project != body['project_id'] or self.collaboration_role not in ('owner', 'admin', 'editor'):
                 raise tornado.web.HTTPError(403, reason='仅画布编辑成员可查询此任务费用')
             settings = self.application.settings
+        elif self.team_resources and self.team_resources['config'].get('cloud_owner') == body.get('credential_owner'):
+            settings = self.team_resources
         config = settings['config']
         if config.get('cloud_owner') and body.get('credential_owner', body.get('owner_id')) != config['cloud_owner']:
             raise tornado.web.HTTPError(403, reason='请由生成任务的账号查询费用')
@@ -890,7 +901,8 @@ async def submit(handler, project_id, data):
     owner_settings = handler.application.settings if personal['config'].get('cloud_mode') else personal
     shared = load_canvas_resources(owner_settings['config'], project_id)
     key_ids = shared.get('generation_key_ids')
-    settings = owner_settings if key_ids else personal
+    team = getattr(handler, 'team_resources', None)
+    settings = owner_settings if key_ids else team or personal
     config = settings['config']
     manager = settings['inference_manager']
     async with manager.lock:
