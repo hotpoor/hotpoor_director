@@ -32,10 +32,16 @@ app.whenReady().then(async () => {
     const origin = 'http://127.0.0.1:' + port;
     const win = new BrowserWindow({width: 1220, height: 880, show: false,
       webPreferences: {contextIsolation: true, sandbox: true, backgroundThrottling: false}});
+    win.webContents.on('console-message', event => {
+      if (event.level === 'error') console.error(event.message);
+    });
     await win.webContents.session.cookies.set({url: origin, name: 'director_bootstrap',
       value: 'canvas-dialogue-smoke', httpOnly: true, path: '/'});
     await win.loadURL(origin);
-    const js = code => win.webContents.executeJavaScript(code, true);
+    const js = async code => {
+      try { return await win.webContents.executeJavaScript(code, true); }
+      catch (error) { throw Error(error.message + '\n' + code.slice(0, 360)); }
+    };
     const wait = async code => {
       for (let attempt = 0; attempt < 300; attempt++) {
         if (await js(code)) return;
@@ -356,6 +362,111 @@ app.whenReady().then(async () => {
         throw Error('Stage 3 used the wrong adapter or result, or repeated a job');
       window.fetch=stagedFetch;
     })()`);
+    await js(`(async()=>{
+      const input=$test('#asset-upload'), files=new DataTransfer();
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=16;
+      const context=canvas.getContext('2d');
+      const names=['角色A.png','场景B.png',...Array.from({length:29},(_,i)=>'素材'+i+'.png')];
+      for(const [i,name] of names.entries()){
+        context.fillStyle=i===0?'#f22':'#29c';context.fillRect(0,0,16,16);
+        const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+        files.items.add(new File([png],name,{type:'image/png'}));
+      }
+      input.files=files.files;input.dispatchEvent(new Event('change'));
+    })()`);
+    await wait("document.querySelectorAll('.asset-card').length===31 && !directorStudio.busy() && !directorStudio.dirty()");
+    await js(`(()=>{
+      $test('[data-canvas-chat-mode="generation"]').click();
+      const source=$test('#generation-chat-source');source.value='cloud';source.dispatchEvent(new Event('change'));
+      $test('#generation-chat-picker').open=true;
+    })()`);
+    await wait("document.querySelectorAll('#generation-chat-materials [data-chat-material^=\"canvas:\"]').length===31");
+    await js(`(()=>{
+      const model=$test('#generation-chat-model');model.value='si:dreamina-seedance-2-5-flash-261115-max|'+dialogueKey;
+      const assets=[...document.querySelectorAll('#generation-chat-materials [data-chat-material^="canvas:"]')];
+      for(const button of assets)button.click();
+      if(document.querySelectorAll('[data-chat-insert]').length!==10||!$test('#generation-chat-status').textContent.includes('图片参考最多 10 项'))
+        throw Error('Flash chat image limit: '+JSON.stringify({model:model.value, options:model.options.length, assets:assets.length,
+          refs:document.querySelectorAll('[data-chat-insert]').length, status:$test('#generation-chat-status').textContent}));
+      model.value=preferredVideo;
+      for(const button of assets.slice(10))button.click();
+      if(document.querySelectorAll('[data-chat-insert]').length!==30||!$test('#generation-chat-status').textContent.includes('图片参考最多 30 项'))
+        throw Error('Max chat still has a lower image limit');
+    })()`);
+    await wait("!!$test('[data-chat-inspect-materials]')");
+    await js("$test('[data-chat-inspect-materials]').click()");
+    await wait("$test('#canvas-dialogue-material-picker').open && document.querySelectorAll('#canvas-dialogue-material-choices input').length>=31");
+    await js(`(()=>{
+      const labels=[...document.querySelectorAll('#canvas-dialogue-material-choices label')];
+      for(const name of ['场景B.png','角色A.png'])labels.find(label=>label.textContent.trim()===name).querySelector('input').click();
+      if($test('#canvas-dialogue-material-count').textContent!=='2')throw Error('Image selection count is incorrect');
+      sendCanvasQuestion('对照两张画布图片，告诉我分别是什么');
+    })()`);
+    await wait(`(async()=>{
+      const turn=(await testApi(chatPath)).body.turns[0];
+      if(turn?.question.startsWith('对照两张画布图片')&&turn.error)throw Error(turn.error);
+      return [...document.querySelectorAll('.canvas-dialogue-answer')].some(answer=>answer.textContent.trim()==='已对照场景 B 和角色 A')
+        && !$test('#canvas-dialogue-send').disabled;
+    })()`);
+    await js(`(()=>{
+      const model=$test('#canvas-dialogue-video-model');model.value=preferredVideo;model.dispatchEvent(new Event('change'));
+      directorStorage.uploadFile=async file=>({url:'https://fixture.example/'+file.name});
+      sendCanvasQuestion('参考场景B.png和角色A.png生成一段视频');
+    })()`);
+    await wait(`(async()=>{
+      const turn=(await testApi(chatPath)).body.turns[0];
+      if(!turn?.question.startsWith('参考场景B.png'))return false;
+      if(turn.error)throw Error(turn.error);
+      const {history}=await testApi('/api/projects/'+projectId+'/history');
+      const job=history.find(row=>row.block_id===turn.id);
+      if(!job)return false;
+      const ids=['场景B.png','角色A.png'].map(name=>directorStudio.currentProject().body.canvas.cards.find(card=>card.name===name).id);
+      if(turn.generation_plan.references.join()!==ids.map(id=>'canvas:'+id).join()||job.body.params.prompt!=='用 @Image1 的场景和 @Image2 的角色')
+        throw Error('Named references did not preserve the selected materials or order');
+      return true;
+    })()`);
+    await js(`(async()=>{
+      $test('#add-video').click();
+      const id=[...document.querySelectorAll('#canvas-world [data-card]')].at(-1).dataset.card;
+      const card=()=>document.querySelector('[data-card="'+id+'"]');
+      card().querySelector('[data-model-source]').focus();
+      if(!await directorEditing.claim('card:'+id))throw Error('Could not edit the video card');
+      const source=card().querySelector('[data-model-source]');
+      source.value='cloud';source.dispatchEvent(new Event('change',{bubbles:true}));
+      for(const [model,total,image,other] of [
+        ['doubao-seedance-2-5-260628-max',50,30,10],
+        ['dreamina-seedance-2-5-260628-max',50,30,10],
+        ['dreamina-seedance-2-5-flash-261115-max',20,10,5]
+      ]){
+        const picker=card().querySelector('[data-field=model]');picker.value='si:'+model;
+        if(!picker.value)throw Error('Model is unavailable on video card: '+model);
+        picker.dispatchEvent(new Event('change',{bubbles:true}));
+        const reference=card().querySelector('[data-mode=reference]');
+        if(!reference)throw Error('Reference mode is missing for '+model);
+        reference.click();
+        for(const [field,label] of [['image_urls','最多 '+image+' 张'],['video_urls','最多 '+other+' 段'],['audio_urls','最多 '+other+' 段']]){
+          if(!card().querySelector('[data-cloud-field='+field+'] label')?.textContent.includes(label))throw Error('Wrong reference field limit for '+model);
+        }
+        if(!card().textContent.includes('混合参考最多 '+total+' 项'))throw Error('Wrong total reference limit for '+model);
+      }
+      const images=card().querySelector('[data-field=image_urls]');
+      images.value=Array.from({length:9},(_,i)=>'https://fixture.example/photo-'+i+'.png').join('\\n');
+      images.dispatchEvent(new Event('input',{bubbles:true}));
+      window.referenceUploads=0;
+      directorStorage.uploadFile=async file=>{referenceUploads++;return {url:'https://fixture.example/'+file.name};};
+      window.dropReference=async name=>{
+        card().querySelector('[data-field=image_urls]').focus();
+        if(!await directorEditing.claim('card:'+id))throw Error('Could not edit reference inputs');
+        const dataTransfer=new DataTransfer();
+        dataTransfer.items.add(new File(['fixture'],name,{type:'image/png'}));
+        card().querySelector('[data-cloud-field=image_urls]').dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer}));
+      };
+      await dropReference('flash-tenth.png');
+    })()`);
+    await wait("[...document.querySelectorAll('[data-field=image_urls]')].some(input=>input.value.includes('flash-tenth.png')) && !directorStudio.busy()");
+    await js("dropReference('flash-eleventh.png')");
+    if(!await js("referenceUploads===1 && $test('#studio-message').textContent.includes('此字段最多 10 项素材')"))
+      throw Error('Flash reference upload accepted an extra image');
     await js(`(()=>{
       $test('[data-canvas-chat-mode="dialogue"]').click();
       const history=$test('#generation-chat-history').getBoundingClientRect();

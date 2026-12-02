@@ -41,7 +41,7 @@ Content-Type: application/json
 
 首尾帧模式使用 text + `role: first_frame` 的 image_url，尾帧可加 `role: last_frame` 的 image_url；首帧必填。这与 `reference_image` 的身份/风格参考不同，不要无意混合。
 
-Director 当前接入豆包和 Dreamina 的 2.0 Max、Fast Max、Mini Max、2.5 Max，具体 ID 见仓库注册表。2.0 为 4–15 秒，2.5 工作台允许 4–30 秒；分辨率 480p/720p，比例 16:9、4:3、1:1、3:4、9:16、21:9。参考合计最多 12，视频和音频分别最多 3。上限是工作台适配值，服务端受理为准。
+Director 接入豆包和 Dreamina 的 2.0 Max、Fast Max、Mini Max、2.5 Max，以及 Dreamina 2.5 Flash。具体模型 ID 和分辨率见仓库注册表。2.0 支持 4–15 秒，2.5 支持 4–30 秒。2.5 Max 的多元素参考上限为 50 项（30 图、10 视频、10 音频），2.5 Flash 为 20 项（10 图、5 视频、5 音频）。2.0 系列的工作台上限为 12 项，视频和音频各最多 3 段。请求以服务端校验为准。 [火山方舟 Seedance 2.5 文档](https://docs.volcengine.com/docs/ark/seedance-2-5?lang=zh)
 
 ## MiniMax H3
 

@@ -2,7 +2,7 @@
   'use strict';
 
   window.createCanvasDialogue = ({request, esc, uid, date, changed, showDocuments, usePrompt,
-    generationContext, executeGeneration, executeRunTask, generationJobs, canRunGeneration, generationBusy,
+    generationContext, materials, executeGeneration, executeRunTask, generationJobs, canRunGeneration, generationBusy,
     requestedModel, modelPreference, switchMediaModel}) => {
     const $ = selector => document.querySelector(selector);
     const form = $('#canvas-dialogue-form');
@@ -25,12 +25,16 @@
     const docNew = $('#canvas-document-new');
     const docChoices = $('#canvas-dialogue-document-choices');
     const referenceCount = $('#canvas-dialogue-reference-count');
+    const materialPicker = $('#canvas-dialogue-material-picker');
+    const materialChoices = $('#canvas-dialogue-material-choices');
+    const materialCount = $('#canvas-dialogue-material-count');
+    const maxPreviews = 5;
     const answerMarkup = new Map();
     let scope = null, visible = false, timer;
 
     function controls() {
-      const waiting = Boolean(scope?.saving || scope?.pending);
-      question.readOnly = Boolean(scope?.saving);
+      const waiting = Boolean(scope?.saving || scope?.pending || scope?.preparingMedia);
+      question.readOnly = Boolean(scope?.saving || scope?.preparingMedia);
       key.disabled = model.disabled = Boolean(scope?.loadingModels || scope?.saving);
       send.disabled = waiting || !scope?.loaded || key.disabled;
       modelLabel.textContent = model.value || '选择模型';
@@ -45,6 +49,70 @@
       docTitle.readOnly = docContent.readOnly = changingDocument;
       for (const button of docForm.querySelectorAll('button')) button.disabled = changingDocument;
     }
+
+    function renderMaterials() {
+      const selected = scope?.materialIds;
+      const images = selected && materialPicker.open ? [...materials().values()].filter(item => item.url && item.mime.startsWith('image/')) : null;
+      if (images) {
+        const keys = new Set(images.map(item => item.key));
+        for (const id of selected) if (!keys.has(id)) selected.delete(id);
+      }
+      materialCount.hidden = !selected?.size;
+      materialCount.textContent = selected?.size || '';
+      if (!images) return;
+      const markup = images.map(item => `<label><input type="checkbox" value="${esc(item.key)}">
+        <img src="${esc(item.url)}" alt="" loading="lazy"><span>${esc(item.name)}</span></label>`).join('');
+      if (materialChoices._markup !== markup) {
+        materialChoices.innerHTML = markup || '<small>当前画布没有可查看的图片</small>';
+        materialChoices._markup = markup;
+      }
+      for (const input of materialChoices.querySelectorAll('input')) {
+        input.checked = selected.has(input.value);
+        input.disabled = Boolean(scope.preparingMedia || scope.saving || (!input.checked && selected.size >= maxPreviews));
+      }
+    }
+
+    async function imagePreview(material) {
+      let bitmap;
+      try {
+        const response = await fetch(material.previewUrl || material.url);
+        if (!response.ok) throw Error();
+        bitmap = await createImageBitmap(await response.blob());
+        const scale = Math.min(1, 768 / Math.max(bitmap.width, bitmap.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return {id: material.key, data: canvas.toDataURL('image/jpeg', 0.75)};
+      } catch {
+        throw Error('无法读取画布图片「' + material.name + '」，请检查图片是否仍可打开');
+      } finally { bitmap?.close(); }
+    }
+
+    async function prepareMaterials(selected, message) {
+      const inventory = [...materials().values()].filter(item => item.url && /^(image|video|audio)\//.test(item.mime));
+      const byId = new Map(inventory.map(item => [item.key, item]));
+      const previews = [...selected].map(id => byId.get(id));
+      if (previews.some(item => !item?.mime.startsWith('image/'))) throw Error('所选图片已从画布移除，请重新选择');
+      const named = inventory.filter(item => item.name && message.includes(item.name));
+      const ordered = new Map([...previews, ...named, ...inventory].map(item => [item.key, item]));
+      const items = [...ordered.values()].slice(0, 400).map(item => ({id: item.key, name: Array.from(item.name).slice(0, 200).join(''), type: item.mime.split('/')[0]}));
+      const images = [];
+      for (const preview of previews) images.push(await imagePreview(preview));
+      return {items, total: inventory.length, images};
+    }
+
+    materialPicker.ontoggle = renderMaterials;
+    materialChoices.onchange = event => {
+      if (!scope || !event.target.matches('input[type=checkbox]')) return;
+      const selected = scope.materialIds;
+      if (!event.target.checked) selected.delete(event.target.value);
+      else if (selected.size < maxPreviews) selected.add(event.target.value);
+      renderMaterials();
+    };
 
     function renderModels(preferred = model.value) {
       const profile = scope.keys.find(item => item.id === key.value);
@@ -525,18 +593,33 @@
       }
       const data = {question: question.value, credential_id: key.value, model: model.value, document_ids: [...current.references]};
       const {context, selections} = generationContext(question.value);
-      const signature = JSON.stringify([data, context?.requested_model, selections]);
+      const signature = JSON.stringify([data, context?.requested_model, selections, [...current.materialIds]]);
       if (current.retry?.signature !== signature) {
-        if (current.retry) current.automaticGeneration.delete(current.retry.id);
-        current.retry = {signature, id: uid(), context, selections};
+        current.preparingMedia = true;
+        controls();renderMaterials();
+        if (current.materialIds.size) status.textContent = '正在准备图片预览…';
+        try {
+          const materialContext = await prepareMaterials(current.materialIds, data.question);
+          if (scope !== current) return;
+          if (current.retry) current.automaticGeneration.delete(current.retry.id);
+          current.retry = {signature, id: uid(), context, selections, materialContext};
+        } catch (error) {
+          if (scope === current) status.textContent = error.message;
+          return;
+        } finally {
+          current.preparingMedia = false;
+          if (scope === current) { controls();renderMaterials(); }
+        }
       }
-      const {id: requestId, context: savedContext, selections: savedSelections} = current.retry;
+      const {id: requestId, context: savedContext, selections: savedSelections, materialContext} = current.retry;
       if (savedContext) current.automaticGeneration.set(requestId, savedSelections);
       status.textContent = '正在提交…';
-      if (!await post(current, {...data, request_id: requestId, generation_context: savedContext}) || scope !== current) return;
+      if (!await post(current, {...data, request_id: requestId, generation_context: savedContext, material_context: materialContext}) || scope !== current) return;
       current.retry = null;
       current.references.clear();
+      current.materialIds.clear();
       renderDocuments();
+      renderMaterials();
       question.value = '';
       status.textContent = '';
     };
@@ -598,7 +681,7 @@
 
     function openProject(projectId) {
       if (!scope) {
-        scope = {projectId, path: '/api/dialogue/canvas/' + projectId, keys: [], turns: new Map(), documents: [], references: new Set(),
+        scope = {projectId, path: '/api/dialogue/canvas/' + projectId, keys: [], turns: new Map(), documents: [], references: new Set(), materialIds: new Set(),
           revision: 0, automaticGeneration: new Map(), generationProgress: new Map(), runs: new Map(),
           runControls: new Set(), runLoads: new Set(), runErrors: new Map()};
         controls();
@@ -626,14 +709,19 @@
         model.replaceChildren();
         docList.replaceChildren();
         docChoices.replaceChildren();
+        materialChoices.replaceChildren();
+        materialChoices._markup = undefined;
         docForm.hidden = true;
         for (const tool of form.querySelectorAll('.canvas-composer-tool')) tool.open = false;
         answerMarkup.clear();
         renderReferenceCount();
+        renderMaterials();
         controls();
       },
       activate() { if (scope?.loaded && !scope.keys.length) loadModels(); },
       refreshModels() { if (visible) return loadModels(); },
+      refreshMaterials: renderMaterials,
+      refreshMaterials: renderMaterials,
       async openDocuments() {
         const current = scope;
         try { await loadDocuments(current); }
@@ -675,11 +763,10 @@
             });
             answerMarkup.set(turn.id, answer);
           }
-          const run = scope.runs.get(turn.generation_plan?.run_id);
-          const images = run?.stages.flat() || turn.generation_plan?.images;
-          return {time: turn.created_at, images, markup: `<article class="canvas-dialogue-turn" data-dialogue-turn="${id}">
+          return {time: turn.created_at, images: turn.generation_plan?.images, markup: `<article class="canvas-dialogue-turn" data-dialogue-turn="${id}">
             <p class="generation-chat-message">${esc(turn.question)}</p>
             ${turn.documents?.length ? `<div class="canvas-turn-refs" aria-label="本轮引用文档">${turn.documents.map(doc => `<span title="版本 ${esc(doc.revision)}">${esc(doc.title)}</span>`).join('')}</div>` : ''}
+            ${turn.material_previews?.length ? `<div class="canvas-turn-refs" aria-label="本轮查看图片">${turn.material_previews.map(item => `<span>${esc(item.name)}</span>`).join('')}</div>` : ''}
             <small class="canvas-turn-meta" title="${esc(turn.key_name)}"><strong class="canvas-turn-model">${esc(turn.model)}</strong><time>${date(turn.created_at)}</time></small>
             ${generation || (turn.answer ? `<div class="canvas-dialogue-answer">${answer || esc(turn.answer)}</div><div class="canvas-dialogue-turn-actions">
               ${canGenerate ? `<button type="button" class="quiet" data-dialogue-prompt="${id}">用作提示词</button>` : ''}

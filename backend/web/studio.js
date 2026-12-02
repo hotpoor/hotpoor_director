@@ -262,6 +262,21 @@
   }
   const connections=()=>state.project.body.canvas.connections ||= [];
   function referenceLimit(card){return state.models.find(m=>m.id===card.model)?.ref_limit || (card.mode==='reference'?8:card.type==='video'?2:1);}
+  const cloudReferenceFields={image_urls:'image',video_urls:'video',audio_urls:'audio'};
+  function referenceTypeLimit(model,kind){
+    return model[`${kind}_ref_limit`] ?? (kind==='image'?model.ref_limit:model.native_api==='kling'?0:3);
+  }
+  function referenceUrls(d,key){return String(d[key]||'').split(/\s+/).filter(Boolean);}
+  function cloudReferenceCountError(model,mode,d,key,added){
+    const limit=referenceTypeLimit(model,cloudReferenceFields[key]);
+    if(referenceUrls(d,key).length+added>limit)return `此字段最多 ${limit} 项素材`;
+    if(model.type==='video'&&mode==='reference'){
+      const fields=model.native_api==='kling'?['image_urls','video_urls']:Object.keys(cloudReferenceFields);
+      const total=fields.reduce((count,field)=>count+referenceUrls(d,field).length,added);
+      if(total>model.ref_limit)return `混合参考最多 ${model.ref_limit} 项素材`;
+    }
+    return '';
+  }
   function referenceLabel(card,i){if((card.model||'').startsWith('qwen-image-2.1'))return 'Image '+(i+1);if(card.mode==='reference'){const d=draft(card),kind=refKind(d,d.refs[i]);return `${{image:'Picture',video:'Video',audio:'Audio'}[kind]} ${d.refs.slice(0,i+1).filter(r=>refKind(d,r)===kind).length}`;}return card.type==='video'?(i?'尾帧':'首帧'):String(i+1);}
   function usesCloudFrames(model){return model.api_version==='v2'||model.video_api==='wan'||model.native_api==='kling';}
   function acceptsReference(card,mime){const spec=availableCardModel(card);if(!spec)return false;if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
@@ -297,7 +312,7 @@
   }
   function cloudReferenceMentions(d,key){
     const kind=key==='video_urls'?'Video':key==='audio_urls'?'Audio':'Image';
-    return String(d[key]||'').split(/\s+/).filter(Boolean).map((url,index)=>{
+    return referenceUrls(d,key).map((url,index)=>{
       const number=key==='last_frame'?2:index+1;
       const klingId={first_frame:'first_frame_1',last_frame:'last_frame_1',image_urls:'image_'+number,video_urls:'video_'+number};
       const token=d.model?.startsWith('si:kling-')?'@'+klingId[key]:d.model?.startsWith('si:wan3.0-video')?({Image:'图',Video:'视频',Audio:'音频'}[kind])+number:'@'+kind+number;
@@ -383,6 +398,7 @@
     const model=state.models.find(m=>m.id===card.model);
     if(model?.provider==='service-inference'){
       const kind=material.mime.split('/')[0];
+      const previousMode=card.mode;
       const keepEdit=card.mode==='edit'&&(model.native_api==='kling'||model.video_api==='wan'&&kind==='video');
       const keepFrame=model.native_api==='kling'&&card.mode==='image'&&kind==='image';
       card.mode=keepEdit||keepFrame?card.mode:model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';
@@ -390,9 +406,9 @@
       if(material.storage==='cloud'){
         const d=draft(card);
         const single=field==='first_frame'||keepEdit&&field==='video_urls';
-        const urls=(d[field]||'').split(/\s+/).filter(Boolean);
-        const limit=single?1:field==='image_urls'?(model.image_ref_limit||model.ref_limit):field==='video_urls'?(model.video_ref_limit||3):(model.audio_ref_limit||3);
-        if(!single&&urls.length>=limit){tell(`最多 ${limit} 项参考素材`);return;}
+        const urls=referenceUrls(d,field);
+        const error=single||urls.includes(material.url)?'':cloudReferenceCountError(model,card.mode,d,field,1);
+        if(error){card.mode=previousMode;tell(error);return;}
         d[field]=single?material.url:[...new Set([...urls,material.url])].join('\n');renderCard(card);changed();tell('已使用云存储 URL 作为参考素材');return;
       }
       draft(card);renderCard(card);changed();
@@ -553,12 +569,16 @@
       html+='<p class="mode-note">填写公网直链（每行一项），或选择文件直传到已配置的云存储。</p>';
       if(wanEdit)html+=refs('video_urls','原视频 URL',1)+'<p class="mode-note">在提示词里写明编辑或延长意图，提交时使用自适应画幅。</p>';
       else if(frames)html+=refs('first_frame','首帧图片 URL',1)+(referenceKeys.includes('last_frame')?refs('last_frame','尾帧图片 URL（可选）',1):'');
-      else html+=refs('image_urls',`参考图片 URL · 最多 ${model.image_ref_limit||model.ref_limit} 张（依填写顺序编号）`);
+      else html+=refs('image_urls',`参考图片 URL · 最多 ${referenceTypeLimit(model,'image')} 张（依填写顺序编号）`);
       if(klingEdit)html+=refs('video_urls','待编辑视频 URL',1);
-      if(model.type==='video'&&card.mode==='reference')html+=refs('video_urls',`参考视频 URL · 最多 ${model.video_ref_limit||3} 段`)+(kling?'':refs('audio_urls',`参考音频 URL · 最多 ${model.audio_ref_limit||3} 段`));
+      if(model.type==='video'&&card.mode==='reference'){
+        html+=refs('video_urls',`参考视频 URL · 最多 ${referenceTypeLimit(model,'video')} 段`);
+        if(!kling)html+=refs('audio_urls',`参考音频 URL · 最多 ${referenceTypeLimit(model,'audio')} 段`);
+        html+=`<p class="mode-note">混合参考最多 ${model.ref_limit} 项</p>`;
+      }
     }
     if(model.type==='image'&&card.mode==='edit'&&model.image_api!=='openai')html+='<p class="mode-note">上传已圈选、涂鸦标记的图片，在提示词中说明编辑位置；也可填写 &lt;point&gt; 或 &lt;bbox&gt; 坐标标签。此处使用已有标记图，尚无内置画笔。</p>';
-    if(model.remote_model==='minimax-h3'&&card.mode==='reference')html+=`<p class="mode-note">混合参考最多12项；视频、音频各最多3段，各类总时长不超过15秒，单段2–15秒。音频限MP3/WAV、每个≤15MB，须搭配图片或视频。保留音色时请写明：&lt;Audio 1&gt;仅参考音色，不复用原台词。服务端负责校验远程素材。</p>`;
+    if(model.remote_model==='minimax-h3'&&card.mode==='reference')html+=`<p class="mode-note">参考视频和音频各自总时长不超过15秒，单段2–15秒。音频限MP3/WAV、每个≤15MB，须搭配图片或视频。保留音色时请写明：&lt;Audio 1&gt;仅参考音色，不复用原台词。服务端负责校验远程素材。</p>`;
     if(!kling&&model.type==='image'&&card.mode==='reference')html+='<p class="mode-note">至少两张参考图，提示词按上传顺序使用「图1」「图2」描述融合关系。</p>';
     if(!kling&&model.type==='image'&&card.mode==='series')html+='<p class="mode-note">可不填参考图。模型根据提示词生成关联组图，实际张数可能少于上限；参考图 + 最多生成张数不能超过 15。</p>';
     html+='<div class="parameter-grid">';
@@ -1304,17 +1324,20 @@
     if(importing||!files.length)return;
     const d=draft(card),project=state.project,mode=card.mode,model=card.model,spec=state.models.find(m=>m.id===model);
     const single=['first_frame','last_frame'].includes(key)||((spec.video_api==='wan'||spec.native_api==='kling')&&mode==='edit'&&key==='video_urls');
-    const limit=single?1:key==='image_urls'?(spec.image_ref_limit||spec.ref_limit):key==='video_urls'?(spec.video_ref_limit||3):(spec.audio_ref_limit||3);
-    const old=(d[key]||'').split(/\s+/).filter(Boolean),kind=key==='video_urls'?'video/':key==='audio_urls'?'audio/':'image/';
+    const kind=(cloudReferenceFields[key]||'image')+'/';
     if(files.some(f=>!f.type.startsWith(kind))){tell('请选择对应类型的素材');return;}
-    if(files.length+(single?0:old.length)>limit){tell(`此字段最多 ${limit} 项素材`);return;}
+    const countError=single?(files.length>1?'此字段最多 1 项素材':''):cloudReferenceCountError(spec,mode,d,key,files.length);
+    if(countError){tell(countError);return;}
     importing=true;
     try{for(const file of files){
       cloudRetries.set(card.id+':'+key,{file,model,mode:card.mode});
       const result=await window.directorStorage.uploadFile(file,tell,project.block_id,{index:files.indexOf(file)+1,total:files.length});
       cloudRetries.delete(card.id+':'+key);
       if(state.project!==project||!cardById(card.id)||card.model!==model||card.mode!==mode)throw Error('素材已上传；卡片已切换，请在原模式重新选择文件');
-      const current=draft(card);current[key]=single?result.url:[current[key],result.url].filter(Boolean).join('\n');changed();
+      const current=draft(card);
+      const error=single?'':cloudReferenceCountError(spec,mode,current,key,1);
+      if(error)throw Error(error);
+      current[key]=single?result.url:[current[key],result.url].filter(Boolean).join('\n');changed();
     }tell('直传完成，公网 URL 已填入参考素材');}
     catch(e){tell(e.message);}finally{importing=false;if(state.project===project&&cardById(card.id))renderCard(card);}
   }
@@ -1375,7 +1398,7 @@
   let chatMode = 'dialogue';
   const canvasDialogue = window.createCanvasDialogue({request, esc, uid, date, changed: renderGenerationChat,
     showDocuments: () => selectChatMode('documents'), usePrompt: useGenerationPrompt,
-    generationContext: canvasGenerationContext, executeGeneration: executeDialogueGeneration, executeRunTask,
+    generationContext: canvasGenerationContext, materials: generationChatMaterials, executeGeneration: executeDialogueGeneration, executeRunTask,
     generationJobs: () => new Map(state.history.map(row=>[row.block_id,row])), canRunGeneration: () => state.jobHistoryReady && dialogueCanGenerate(),
     generationBusy: () => sendingChat||importing,
     requestedModel, modelPreference: dialogueModelPreference, switchMediaModel});
@@ -1431,15 +1454,17 @@
       if(card.type!=='asset'||!chatMediaKinds[card.mime?.split('/')[0]])continue;
       const key = 'canvas:'+card.id;
       materials.set(key,{key,name:cardName(card),mime:card.mime,asset:card.storage==='cloud'?null:card.asset_id,
-        url:card.storage==='cloud'?chatCloudReference(card.url):'/api/assets/'+card.asset_id,cloud:card.storage==='cloud'});
+        url:card.storage==='cloud'?chatCloudReference(card.url):'/api/assets/'+card.asset_id,cloud:card.storage==='cloud',
+        previewUrl:card.storage==='cloud'&&card.mime.startsWith('image/')?'/api/storage/uploads/'+card.asset_id+'/image':null});
     }
     for(const row of state.history){
       if(row.body.status!=='completed'||!canvasCards.has(row.body.card_id))continue;
       for(const [index,output] of row.body.outputs.entries()){
         const key = 'output:'+row.block_id+':'+index;
+        const remote=chatCloudReference(output.remote_url);
         materials.set(key,{key,name:cardName(canvasCards.get(row.body.card_id))+' · '+date(row.createtime)+' · 结果 '+(index+1),
-          mime:output.mime||(row.body.type==='video'?'video/mp4':'image/png'),url:chatCloudReference(output.remote_url)||outputUrl(row,index),
-          cloud:Boolean(chatCloudReference(output.remote_url))});
+          mime:output.mime||(row.body.type==='video'?'video/mp4':'image/png'),url:remote||outputUrl(row,index),
+          cloud:Boolean(remote),previewUrl:remote?.startsWith('/api/storage/uploads/')?remote.replace(/\/read$/,'/image'):null});
       }
     }
     return materials;
@@ -1447,9 +1472,10 @@
   function renderChatPicker(){
     if(generationChat.hidden||!chatPicker.open||!state.project)return;
     const candidates = [...generationChatMaterials().values()].filter(m=>m.url);
-    const markup = candidates.map(m=>`<button type="button" class="quiet" data-chat-material="${esc(m.key)}" draggable="true" title="${esc(m.name)}">${chatMediaKinds[m.mime.split('/')[0]]} · ${esc(m.name)}</button>`).join('');
+    const markup = (!window.directorPublicShare?'<button type="button" class="quiet" data-chat-inspect-materials>用 LLM 查看画布素材</button>':'')+
+      (candidates.map(m=>`<button type="button" class="quiet" data-chat-material="${esc(m.key)}" draggable="true" title="${esc(m.name)}">${chatMediaKinds[m.mime.split('/')[0]]} · ${esc(m.name)}</button>`).join('')||'<small>画布暂无素材</small>');
     const target = $('#generation-chat-materials');
-    if(target._markup!==markup){target.innerHTML=markup||'<small>画布暂无素材</small>';target._markup=markup;}
+    if(target._markup!==markup){target.innerHTML=markup;target._markup=markup;}
     for(const button of target.querySelectorAll('button'))button.disabled=sendingChat||chatReferences.some(ref=>ref.key===button.dataset.chatMaterial);
   }
   function renderChatReferences(){
@@ -1604,7 +1630,7 @@
     const materials=generationChatMaterials();
     const refs=references.map((id,index)=>{
       const material=materials.get(id);
-      if(!material?.url)throw Error('本轮引用的参考成品已不可用');
+      if(!material?.url)throw Error('本轮引用的素材已不可用');
       return {...material,number:index+1};
     });
     await submitChatGeneration({selection:selected,requests,refs,report,meta});
@@ -1651,6 +1677,7 @@
     }
     chatForm.hidden=chatMode!=='generation'||!canGenerate;
     dialogueForm.hidden=chatMode!=='dialogue'||!privateChat;
+    if(!dialogueForm.hidden)canvasDialogue.refreshMaterials();
     documentsPanel.hidden=chatMode!=='documents'||!privateChat;
     chatHistory.hidden=!documentsPanel.hidden;
     $('#canvas-document-use').hidden=!canGenerate;
@@ -1730,7 +1757,17 @@
     const material=generationChatMaterials().get(key);
     if(!material?.url){chatStatus.textContent='找不到这项画布素材';return;}
     if(chatReferences.some(ref=>ref.key===key||ref.url===material.url)){chatStatus.textContent='这项素材已在本轮引用中';return;}
-    if(chatReferences.length>=16){chatStatus.textContent='一轮最多添加 16 项素材，实际数量以模型限制为准';return;}
+    const model=chatModelOptions.get(chatModel.value)?.model;
+    const videoReference=model?.type==='video'&&model.modes.includes('reference');
+    const limit=videoReference?model.ref_limit:16;
+    if(chatReferences.length>=limit){chatStatus.textContent=`一轮最多添加 ${limit} 项素材`;return;}
+    if(videoReference){
+      const kind=material.mime.split('/')[0], maximum=referenceTypeLimit(model,kind);
+      if(chatReferences.filter(ref=>ref.mime.startsWith(kind+'/')).length>=maximum){
+        chatStatus.textContent=maximum?`${chatMediaKinds[kind]}参考最多 ${maximum} 项`:`所选模型不支持${chatMediaKinds[kind]}参考`;
+        return;
+      }
+    }
     chatReferences.push({...material,number:++chatReferenceNumber});
     selectChatMode('generation');
     chatStatus.textContent='已添加 '+material.name;
@@ -1755,8 +1792,8 @@
     const tokens=new Map();
     for(const [index,ref] of refs.entries()){
       const kind=kinds[index], number=++counts[kind];
-      const maximum=kind==='image'?(kling&&model.type==='video'&&mode==='image'?(model.kling_last_frame?2:1):(model.image_ref_limit||limit)):kling?(model.video_ref_limit||0):3;
-      if(number>maximum)throw Error(`${chatMediaKinds[kind]}参考数量超过所选模型的限制`);
+      const maximum=kling&&model.type==='video'&&mode==='image'&&kind==='image'?(model.kling_last_frame?2:1):referenceTypeLimit(model,kind)??limit;
+      if(number>maximum)throw Error(`${chatMediaKinds[kind]}参考最多 ${maximum} 项`);
       const token=kling?'@'+(model.type==='video'&&mode==='image'?(index?'last_frame_1':'first_frame_1'):kind+'_'+number):model.id==='minimax-h3-ref2va'||model.remote_model==='minimax-h3'?'<'+{image:'Picture',video:'Video',audio:'Audio'}[kind]+' '+number+'>':
         cloud&&model.type==='image'?'图'+number:
         cloud?'@'+{image:'Image',video:'Video',audio:'Audio'}[kind]+number:
@@ -1862,6 +1899,12 @@
     }catch{chatStatus.textContent='无法识别拖入的画布素材';}
   });
   $('#editor').addEventListener('click',event=>{
+    if(event.target.closest('[data-chat-inspect-materials]')){
+      selectChatMode('dialogue');
+      const picker=$('#canvas-dialogue-material-picker');
+      picker.open=true;picker.querySelector('summary').focus();
+      return;
+    }
     const button=event.target.closest('[data-chat-material],[data-chat-remove],[data-chat-insert]');
     if(!button||sendingChat)return;
     if(button.dataset.chatMaterial){addChatReference(button.dataset.chatMaterial);return;}

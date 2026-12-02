@@ -136,6 +136,36 @@ def test_canvas_image_and_video_preferences_resolve_independently():
         plan_context({**config, 'preferred_models': {'image': video, 'video': image}}, '生成一段兔子视频')
 
 
+def test_canvas_materials_keep_media_types_and_resolve_only_known_reference_aliases():
+    import json
+    from backend.canvas_generation import generation_plan, material_context, plan_context
+
+    image = {'id': 'canvas:' + 'a'*32, 'name': '角色.png', 'type': 'image'}
+    video = {'id': 'output:' + 'b'*32 + ':0', 'name': '转场参考', 'type': 'video'}
+    audio = {'id': 'canvas:' + 'c'*32, 'name': '环境声.wav', 'type': 'audio'}
+    preview = 'data:image/jpeg;base64,/9j/2Q=='
+    source = {'items': [video, image, audio], 'total': 3, 'images': [{'id': image['id'], 'data': preview}]}
+    question = '参考转场和角色生成一段视频'
+    text, aliases, previews = material_context(source, question, 4096)
+    assert aliases == {'R1': image['id'], 'R2': video['id'], 'R3': audio['id']}
+    assert '【当前项目画布素材】' in text and '环境声.wav' in text and text.endswith(question)
+    assert preview not in text and previews == [('R1 · 角色.png', preview)]
+    model = 'si:dreamina-seedance-2-5-260628-max'
+    context = plan_context({'models': [model]}, question)
+    context['materials'] = aliases
+
+    def result(references):
+        arguments = {'model': model, 'prompt': '从 @素材1 运镜并保持 @素材2 的外观', 'references': references}
+        return {'output': [{'type': 'function_call', 'name': 'generate_media', 'arguments': json.dumps(arguments)}]}
+
+    assert generation_plan(result(['R2', 'R1']), '/v1/responses', context)['references'] == [video['id'], image['id']]
+    for invalid in (['R4'], ['R1', 'R1'], [image['id']], [{'url': 'https://example.com/image.jpg'}]):
+        with pytest.raises(ProviderError, match='参考素材编号'):
+            generation_plan(result(invalid), '/v1/responses', context)
+    with pytest.raises(HTTPError):
+        material_context({**source, 'images': [{'id': audio['id'], 'data': preview}]}, question, 4096)
+
+
 def test_endpoint_and_payload_never_send_incompatible_tools():
     messages = [{'role': 'user', 'content': 'hello'}]
     assert endpoint('gpt-6-astra') == '/v1/responses'

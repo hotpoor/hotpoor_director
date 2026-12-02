@@ -21,6 +21,12 @@ if not (config['data_dir']/'postgres').exists():
 
 fake_key='fake-ui-key-not-a-real-credential'
 calls={}
+def canvas_question(message):
+    content = message['content']
+    text = content[0]['text'] if isinstance(content, list) else content
+    return text.rsplit('【素材清单结束】\n\n', 1)[-1]
+
+
 async def fake_api(key,path,data=None):
     if path.startswith('/manage/'):
         if key not in ('sk-mgmt-v1-ui-main-management-key', 'sk-mgmt-v1-ui-other-management-key'):
@@ -35,11 +41,11 @@ async def fake_api(key,path,data=None):
         language = 'fixture-canvas-chat' if key == 'second-ui-key-not-real' else 'gpt-6-fixture-canvas'
         return {'data':[{'id': language, 'type': 'llm', 'context_length': 8192},
                         *[{'id':m['remote_model'],'type':m['type']} for m in inference.BY_ID.values() if key==fake_key or m['type']=='video']]}
-    if path == '/v1/responses' and data['input'][-1]['content'].startswith('用 gpt-6-fixture-canvas'):
+    if path == '/v1/responses' and canvas_question(data['input'][-1]).startswith('用 gpt-6-fixture-canvas'):
         assert key == fake_key and data['model'] == 'gpt-6-fixture-canvas' and 'tools' not in data
         return {'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant',
                 'content': [{'type': 'output_text', 'text': '已使用指定的 LLM'}]}]}
-    if path == '/v1/responses' and data['input'][-1]['content'].startswith('按 01–08 的顺序直接生成八张独立的'):
+    if path == '/v1/responses' and canvas_question(data['input'][-1]).startswith('按 01–08 的顺序直接生成八张独立的'):
         assert key == fake_key
         function = data['tools'][0]
         assert function['name'] == 'generate_media' and 'prompts' in function['parameters']['required']
@@ -47,7 +53,7 @@ async def fake_api(key,path,data=None):
             f'批量测试 {index:02d} · 独立 2:3 竖版角色卡' for index in range(1, 9)]}
         return {'status': 'completed', 'output': [
             {'type': 'function_call', 'name': 'generate_media', 'arguments': json.dumps(arguments)}]}
-    if path == '/v1/responses' and data['input'][-1]['content'].startswith('先同时生成三张流程测试图'):
+    if path == '/v1/responses' and canvas_question(data['input'][-1]).startswith('先同时生成三张流程测试图'):
         assert key == fake_key
         tool = next(tool for tool in data['tools'] if tool['name'] == 'generate_media_stages')
         assert tool['parameters']['properties']['stages']['items']['type'] == 'array'
@@ -57,10 +63,30 @@ async def fake_api(key,path,data=None):
                      [task('D', ['B:0'])], [{**task('E', ['D:0']), 'model': 'z-image-turbo'}]], 'pause_between_stages': True}
         return {'status': 'completed', 'output': [
             {'type': 'function_call', 'name': tool['name'], 'arguments': json.dumps(arguments)}]}
+    if path == '/v1/responses' and canvas_question(data['input'][-1]) == '对照两张画布图片，告诉我分别是什么':
+        content = data['input'][-1]['content']
+        assert key == fake_key and not data.get('tools')
+        assert all(name in content[0]['text'] for name in ('角色A.png', '场景B.png'))
+        assert [part['type'] for part in content] == ['input_text', 'input_text', 'input_image', 'input_text', 'input_image']
+        assert 'R1 · 场景B.png' in content[1]['text'] and 'R2 · 角色A.png' in content[3]['text']
+        assert all(content[index]['image_url'].startswith('data:image/jpeg;base64,') for index in (2, 4))
+        return {'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': '已对照场景 B 和角色 A'}]}]}
+    if path == '/v1/responses' and canvas_question(data['input'][-1]).startswith('参考场景B.png和角色A.png生成'):
+        text = data['input'][-1]['content']
+        rows = [json.loads(line) for line in text.splitlines() if line.startswith('["R')]
+        materials = {row[2]: row[0] for row in rows}
+        references = [materials['场景B.png'], materials['角色A.png']]
+        tool = data['tools'][0]
+        assert tool['name'] == 'generate_media' and '50 项' in tool['description']
+        assert all(ref in tool['parameters']['properties']['references']['items']['enum'] for ref in references)
+        arguments = {'model': 'preferred_video', 'prompts': ['用 @素材1 的场景和 @素材2 的角色'], 'references': references}
+        return {'status': 'completed', 'output': [
+            {'type': 'function_call', 'name': 'generate_media', 'arguments': json.dumps(arguments)}]}
     if path == '/v1/chat/completions':
         assert key == 'second-ui-key-not-real' and data['model'] == 'fixture-canvas-chat'
         messages = data['messages']
-        question = messages[-1]['content']
+        question = canvas_question(messages[-1])
         if question.startswith(('帮我用 Seedream 5.5 EP', '生成一张兔子测试图', '生成一段兔子测试视频',
                                 '帮我用 dreamina-seedance-2-0-260128-max')):
             function = data['tools'][0]['function']

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101010">
   <title>Hotpoor Director · 导演工作站</title>
-  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=staged-generation">
+  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=canvas-materials">
   <link rel="stylesheet" href="/static/dialogs.css?v=staged-generation">
   <link rel="stylesheet" href="/static/timeline.css">
   <link rel="stylesheet" href="/static/album.css">
@@ -57,6 +57,10 @@
               <details name="canvas-dialogue-tools" class="canvas-composer-tool" id="canvas-dialogue-documents">
                 <summary aria-label="本轮引用文档" title="本轮引用文档">＋ 引用<span id="canvas-dialogue-reference-count" hidden></span></summary>
                 <div class="canvas-composer-popover" id="canvas-dialogue-document-choices"></div>
+              </details>
+              <details name="canvas-dialogue-tools" class="canvas-composer-tool" id="canvas-dialogue-material-picker">
+                <summary aria-label="选择图片给 LLM 查看" title="选择图片给 LLM 查看">＋ 看图<span id="canvas-dialogue-material-count" hidden></span></summary>
+                <div class="canvas-composer-popover" id="canvas-dialogue-material-choices"></div>
               </details>
               <details name="canvas-dialogue-tools" class="canvas-composer-tool canvas-preferred-model" id="canvas-dialogue-model-picker">
                 <summary aria-label="选择 LLM 和应用 AK"><span>LLM</span><strong id="canvas-dialogue-model-label">选择模型</strong><span aria-hidden="true">⌄</span></summary>
@@ -141,8 +145,8 @@
   <script src="/static/comments.js"></script>
   <script src="/static/dialogs.js?v=staged-generation"></script>
   <script src="/static/live-merge.js"></script>
-  <script src="/static/canvas-dialogue.js?v=staged-generation"></script>
-  <script src="/static/studio.js?v=staged-generation"></script>
+  <script src="/static/canvas-dialogue.js?v=canvas-materials"></script>
+  <script src="/static/studio.js?v=canvas-materials"></script>
   <script src="/static/speech.js"></script>
   <script src="/static/timeline.js?v=20261130-timeline-poster"></script>
   <script src="/static/album.js"></script>

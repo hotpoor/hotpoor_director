@@ -67,7 +67,8 @@ async def authorize_submission(conn, project_id, owner, actor, data):
     task = tasks.get(data['request_id'])
     if not task or task['model'] != data.get('model'):
         raise HTTPError(409, reason='任务已变更，请刷新生成流程')
-    external = {ref['material'].split(':')[1] for ref in task['references'] if 'material' in ref}
+    materials = [ref['material'].split(':') for ref in task['references'] if 'material' in ref]
+    external = {parts[1] for parts in materials if parts[0] == 'output'}
     jobs = await results(conn, project_id, owner, tasks.keys() | external)
     if task['request_id'] in jobs:
         return  # The existing generation endpoint returns the same job for this UUID.
@@ -78,9 +79,20 @@ async def authorize_submission(conn, project_id, owner, actor, data):
     if (task not in stage or run['pause_between_stages'] and index > run['through_stage']
             or any(jobs.get(item['request_id'], {}).get('status') in FAILED for item in stage)):
         raise HTTPError(409, reason='当前阶段需等待上一阶段完成或处理失败任务')
+    asset_cards = {parts[1] for parts in materials if parts[0] == 'canvas'}
+    if asset_cards:
+        row = await (await conn.execute(
+            "SELECT body->'canvas'->'cards' AS cards FROM entities WHERE block_id=%s "
+            "AND body->>'kind'='project' AND body->>'owner_id'=%s",
+            (project_id, owner), block_id=project_id)).fetchone()
+        available = {card['id'] for card in ((row or {}).get('cards') or []) if card['type'] == 'asset'}
+        if not asset_cards <= available:
+            raise HTTPError(409, reason='指定的参考素材在当前画布不可用')
     by_id = {item['id']: item for item in tasks.values()}
     for ref in task['references']:
         if 'material' in ref:
+            if ref['material'].startswith('canvas:'):
+                continue
             _, job_id, output = ref['material'].split(':')
             index = int(output)
         else:

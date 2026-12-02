@@ -32,24 +32,28 @@ for remote in [
         ref_limit=16, output_formats=['png','jpeg','webp'], optimize_modes=[],
         qualities=['auto','low','medium','high'] + (['xhigh','max'] if remote.startswith('gpt-image-2.5-') else []),
         note='service-inference · GPT 生图；支持文字生成、参考图编辑及多图融合，按实际调用计费。'))
+seedance_20_refs = dict(ref_limit=12)
+seedance_25_refs = dict(ref_limit=50, image_ref_limit=30, video_ref_limit=10, audio_ref_limit=10)
+seedance_flash_refs = dict(ref_limit=20, image_ref_limit=10, video_ref_limit=5, audio_ref_limit=5)
 for family in ('doubao', 'dreamina'):
     variants = [
-        ('2-0-260128-max', 15, True),
-        ('2-0-fast-260128-max', 15, False),
-        ('2-0-mini-260615-max', 15, False),
-        ('2-5-260628-max', 30, True),
+        ('2-0-260128-max', 15, True, seedance_20_refs),
+        ('2-0-fast-260128-max', 15, False, seedance_20_refs),
+        ('2-0-mini-260615-max', 15, False, seedance_20_refs),
+        ('2-5-260628-max', 30, True, seedance_25_refs),
     ]
     if family == 'dreamina':
-        variants.append(('2-5-flash-261115-max', 30, False))
-    for suffix, max_duration, supports_4k in variants:
+        variants.append(('2-5-flash-261115-max', 30, False, seedance_flash_refs))
+    for suffix, max_duration, supports_4k, reference_limits in variants:
         remote=f'{family}-seedance-{suffix}'
         resolutions = ['480p', '720p']
         if supports_4k:
             resolutions += ['1080p', '4k']
         MODELS.append(dict(id='si:'+remote, remote_model=remote, name=remote,
             provider=PROVIDER, type='video', modes=['text','image','reference'], resolutions=resolutions,
-            default_duration=5, min_duration=4, max_duration=max_duration, ref_limit=12, api_version='v2',
-            note='service-inference · 首尾帧或多元素参考；用 @Image1 / @Video1 引用按顺序填写的公网素材。'))
+            default_duration=5, min_duration=4, max_duration=max_duration, api_version='v2',
+            note='service-inference · 首尾帧或多元素参考；用 @Image1 / @Video1 引用按顺序填写的公网素材。',
+            **reference_limits))
 MODELS.append(dict(id='si:minimax-h3', remote_model='minimax-h3', name='MiniMax H3 · 云端', provider=PROVIDER,
     type='video', modes=['text','image','reference'], resolutions=['768P','2K'], default_duration=5,
     min_duration=4, max_duration=15, ref_limit=12, image_ref_limit=9, api_version='v1',

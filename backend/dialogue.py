@@ -14,7 +14,7 @@ from backend import inference
 from backend import dialogue_context
 from backend import canvas_generation
 from backend import wiki
-from backend.dialogue_files import attachment_ids, file_for, public_file, prepare_messages
+from backend.dialogue_files import attachment_ids, file_for, image_part, public_file, prepare_messages
 
 MAX_CONTEXT = 120000
 PENDING_TIMEOUT_MS = 330000
@@ -249,7 +249,8 @@ async def recent_history(conn, body, owner, conversation_id):
 
 
 def submission_stats(raw_messages, prepared_messages, model, path, agent=False, folders=None, generation=None):
-    attachments = [file for message in raw_messages for file in message.get('attachments', [])]
+    attachments = [file for message in raw_messages for field in ('attachments', 'material_previews')
+                   for file in message.get(field, [])]
     text_chars = 0
     for message in prepared_messages:
         content = message.get('content')
@@ -326,7 +327,9 @@ async def complete(pool, owner, conversation_id, pack_id, turn_id, key, model, m
                         turn = next(t for t in pack['body']['turns'] if t['id'] == turn_id)
                         turn['context_summary'] = summary
                         turn['phase'] = 'answering'
-                        stats_messages = [*messages[:-1], {**messages[-1], 'attachments': turn.get('attachments', []) if not continuation else []}]
+                        stats_messages = [*messages[:-1], {**messages[-1],
+                            'attachments': turn.get('attachments', []) if not continuation else [],
+                            'material_previews': turn.get('material_previews', []) if not continuation else []}]
                         turn['submission'] = submission_stats(stats_messages, messages, model, path, agent, folders, generation)
                         turn['submission']['summarized'] = True
                         turn['context_ids'] = []
@@ -637,13 +640,17 @@ class DialogueHandler(PrivateHandler):
             if saved_summary:
                 messages.insert(0, dialogue_context.memory_message(saved_summary['text']))
             attachments = [public_file(await file_for(conn, file_id, self.owner, conversation_id)) for file_id in file_ids]
-            documents, content = [], question
+            documents, content, previews = [], question, []
             if body.get('canvas_project_id'):
                 from backend.canvas_documents import document_context
                 documents, content = await document_context(conn, self.owner, body['canvas_project_id'], data.get('document_ids', []), question)
                 if dialogue_context.estimated_tokens([{'content': content}]) >= input_tokens:
                     raise HTTPError(400, reason='当前问题和所选文档超过模型的输入预算，请缩短输入、减少引用或切换模型')
-            messages.append({'role': 'user', 'content': content, 'attachments': attachments})
+                content, materials, previews = canvas_generation.material_context(data.get('material_context'), content, input_tokens, MAX_CONTEXT)
+                if generation and materials:
+                    generation['materials'] = materials
+            material_previews = [{'name': label, 'size': len(uri.partition(',')[2]) * 3 // 4} for label, uri in previews]
+            messages.append({'role': 'user', 'content': content, 'attachments': attachments, 'material_previews': material_previews})
             if agent:
                 names = data.get('credential_names', [])
                 if not isinstance(names, list) or len(names) > 100 or any(not isinstance(n, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', n) for n in names):
@@ -662,6 +669,15 @@ class DialogueHandler(PrivateHandler):
             await prepare_messages(conn, [messages[-1]], self.settings['config'], self.owner, conversation_id, path)
             raw_messages = messages
             messages = await prepare_messages(conn, messages, self.settings['config'], self.owner, conversation_id, path, enforce_limits=False)
+            if previews:
+                text_type = 'input_text' if path == '/v1/responses' else 'text'
+                prepared = messages[-1]['content']
+                parts = list(prepared) if isinstance(prepared, list) else [{'type': text_type, 'text': prepared}]
+                for label, uri in previews:
+                    parts.extend([{'type': text_type, 'text': '图片预览 · ' + label}, image_part(uri, path)])
+                messages[-1]['content'] = parts
+                if dialogue_context.estimated_tokens(messages[-1:]) >= input_tokens:
+                    raise HTTPError(400, reason='当前问题和图片超出模型输入预算，请减少图片或缩短问题')
             wiki_report = None
             if data.get('use_wiki'):
                 wiki_cfg = wiki.load_config(self.settings['config'])
@@ -707,6 +723,8 @@ class DialogueHandler(PrivateHandler):
                     'status': 'running', 'created_at': int(time.time() * 1000)}
             if documents:
                 turn['documents'] = documents
+            if material_previews:
+                turn['material_previews'] = material_previews
             if wiki_report is not None:
                 turn['wiki_retrieval'] = wiki_report
             if saved_summary:
@@ -755,7 +773,7 @@ class CanvasDialogueHandler(DialogueHandler):
         action = data.get('action', 'send')
         if action == 'send':
             data = {field: data[field] for field in ('question', 'request_id', 'credential_id', 'model', 'document_ids',
-                                                    'generation_context') if field in data}
+                                                    'generation_context', 'material_context') if field in data}
             validate_question(data)
         elif action == 'configure':
             data = {'action': action, **dialogue_options({'pack_size': data.get('pack_size')})}

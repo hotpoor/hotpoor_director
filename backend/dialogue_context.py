@@ -45,9 +45,21 @@ def input_budget(model, config):
 
 
 def estimated_tokens(messages):
-    # Canvas dialogue is text-only. Tokenizers vary by model, so use a UTF-8
-    # estimate with message overhead and allow structured upstream overflow recovery.
-    return 4 + sum(4 + (len(m['content'].encode('utf-8')) + 1) // 2 for m in messages)
+    # Estimate UTF-8 text and thumbnail input separately. The provider may
+    # apply a different tokenizer or image budget.
+    total = 4
+    for message in messages:
+        total += 4
+        content = message['content']
+        if isinstance(content, str):
+            total += (len(content.encode()) + 1) // 2
+        elif isinstance(content, list):
+            for part in content:
+                if part.get('type') in ('input_image', 'image_url'):
+                    total += 512
+                else:
+                    total += (len(part.get('text', '').encode()) + 1) // 2
+    return total
 
 
 def needs_summary(messages, input_tokens=None):

@@ -400,6 +400,31 @@ def test_seedance_25_thirty_second_limit(family):
     with pytest.raises(ValueError):payload_for(old,'text',dict(prompt='scene',duration=30))
 
 
+@pytest.mark.parametrize('remote,limits', [
+    ('doubao-seedance-2-5-260628-max', {'image': 30, 'video': 10, 'audio': 10}),
+    ('dreamina-seedance-2-5-260628-max', {'image': 30, 'video': 10, 'audio': 10}),
+    ('dreamina-seedance-2-5-flash-261115-max', {'image': 10, 'video': 5, 'audio': 5}),
+])
+def test_seedance_25_reference_limits(remote, limits):
+    model = BY_ID['si:' + remote]
+    assert model['ref_limit'] == sum(limits.values())
+    params = {'prompt': 'Match the supplied references'}
+    extensions = {'image': 'png', 'video': 'mp4', 'audio': 'wav'}
+    expected = []
+    for kind, limit in limits.items():
+        urls = [f'https://cdn.example/{kind}-{index}.{extensions[kind]}' for index in range(limit)]
+        params[kind + '_urls'] = '\n'.join(urls)
+        expected.extend((kind, url) for url in urls)
+    content = payload_for(model, 'reference', params)['content'][1:]
+    assert [(item['role'], item[kind + '_url']['url']) for item, (kind, _) in zip(content, expected, strict=True)] == [
+        ('reference_' + kind, url) for kind, url in expected]
+
+    for kind, limit in limits.items():
+        over_limit = params[kind + '_urls'] + f'\nhttps://cdn.example/extra.{extensions[kind]}'
+        with pytest.raises(ValueError, match=f'参考素材最多 {limit} 项'):
+            payload_for(model, 'reference', {'prompt': params['prompt'], kind + '_urls': over_limit})
+
+
 def test_multi_keys_migrate_switch_and_keep_job_key(tmp_path):
     from backend.inference import load_keys,save_keys,key_profile
     config={'data_dir':tmp_path};(tmp_path/'.service-inference.json').write_text(json.dumps({'api_key':KEY}))
