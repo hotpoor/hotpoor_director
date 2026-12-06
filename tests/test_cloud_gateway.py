@@ -164,7 +164,8 @@ def test_shared_canvas_runtime_owner_isolation_and_static_prefix(gateway):
     assert httpx.get(runtime_url + '/api/projects', trust_env=False).status_code == 403
 
 
-def test_real_desktop_push_cloud_edit_pull_new_uuid_and_receipt(gateway, service):
+@pytest.mark.parametrize('scope', ['sync', 'generation'])
+def test_real_desktop_push_cloud_edit_pull_new_uuid_and_receipt(gateway, service, scope):
     import os
     import socket
     import time
@@ -173,10 +174,10 @@ def test_real_desktop_push_cloud_edit_pull_new_uuid_and_receipt(gateway, service
     from backend.sync_protocol import digest as snapshot_digest
     c, app, users = gateway; config, _ = service
     login(c, users[0])
-    key = c.post('/hotpoor/director/auth/keys', json={'name': '双端集成测试', 'expires_at': None}).json()['access_key']
+    key = c.post('/hotpoor/director/auth/keys', json={'name': '双端集成测试', 'scope': scope, 'expires_at': None}).json()['access_key']
     with closing(socket.socket()) as sock:
         sock.bind(('127.0.0.1', 0)); cloud_port = sock.getsockname()[1]
-    directory = config['data_dir'] / 'desktop-sync'; directory.mkdir()
+    directory = config['data_dir'] / f'desktop-sync-{scope}'; directory.mkdir()
     saved = {k: v for k, v in config.items() if k not in ('data_dir', 'pg_bin')}; saved['postgres'] = {**saved['postgres'], 'mode': 'external'}
     (directory / 'config.json').write_text(json.dumps(saved))
     log = (directory / 'integration.log').open('w')
@@ -258,6 +259,9 @@ def test_dedicated_cloud_database_migration_is_repeatable(gateway, service):
 def test_user_selected_key_expiration_and_management(gateway):
     c, app, users = gateway
     login(c, users[0])
+    page = c.get('/hotpoor/director/authorize')
+    assert page.status_code == 200
+    assert '<option value="sync">同步</option><option value="generation">同步 + 生成 API</option>' in page.text
     route = '/hotpoor/director/auth/keys'
     assert c.post(route, json={'name': 'missing choice'}).status_code == 422
     for invalid in (app.now() - 1, True, 'tomorrow', 253402300800000):
@@ -777,8 +781,9 @@ def test_editor_generation_uses_only_own_credentials(gateway,monkeypatch):
     assert c.post(reveal_path, json={}).json()['access_key']==generation_key['access_key']
     c.cookies.clear(); c.headers.clear(); c.headers['Authorization']='Bearer '+sync_key['access_key']
     denied = c.post(route+'/generate',json=payload)
-    assert denied.status_code==403 and '生成 API' in denied.text
+    assert denied.status_code==403 and '同步 + 生成 API' in denied.text
     c.headers['Authorization']='Bearer '+generation_key['access_key']
+    assert c.get('/hotpoor/director/api/sync/catalog').status_code==200
     assert c.post('/hotpoor/director/api/settings/service-inference',json={}).status_code==403
 
     members_path = '/hotpoor/director/api/collaboration/'+pid+'/members'
