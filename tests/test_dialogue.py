@@ -171,6 +171,12 @@ def test_endpoint_and_payload_never_send_incompatible_tools():
     assert endpoint('gpt-6-astra') == '/v1/responses'
     assert endpoint('other') == '/v1/chat/completions'
     assert endpoint('other', 'responses') == '/v1/responses'
+    assert endpoint('grok-4.20-multi-agent-0309') == '/v1/responses'
+    assert endpoint('grok-4.7') == '/v1/chat/completions'
+    with pytest.raises(HTTPError): endpoint('grok-4.20-multi-agent-0309', 'chat')
+    from backend.dialogue import language_models
+    cached = [{'id':'grok-4.7','type':'llm'}, {'id':'grok-imagine-image-2.0','type':'llm'}]
+    assert language_models(cached) == cached[:1]
     for path in ['/v1/responses', '/v1/chat/completions']:
         body = request_body('gpt-6-astra', messages, path)
         assert not {'tools', 'reasoning_effort', 'reasoning'} & body.keys()

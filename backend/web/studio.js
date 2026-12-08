@@ -231,6 +231,7 @@
     }
     const current = {...defaults, ...card.drafts[card.mode], ...(card.model ? {model:card.model} : {})};
     if(spec?.sizes?.length && !spec.sizes.includes(current.size))current.size=spec.sizes[0];
+    if(spec?.image_api==='grok'&&!spec.ratios.includes(current.ratio))current.ratio=spec.default_ratio;
     if(spec?.resolutions?.length && !spec.resolutions.includes(current.resolution))current.resolution=defaults.resolution;
     if(spec?.native_api==='kling'&&spec.type==='video'){
       if(!spec.kling_last_frame)current.last_frame='';
@@ -602,7 +603,12 @@
     if(!kling&&model.type==='image'&&card.mode==='reference')html+='<p class="mode-note">至少两张参考图，提示词按上传顺序使用「图1」「图2」描述融合关系。</p>';
     if(!kling&&model.type==='image'&&card.mode==='series')html+='<p class="mode-note">可不填参考图。模型根据提示词生成关联组图，实际张数可能少于上限；参考图 + 最多生成张数不能超过 15。</p>';
     html+='<div class="parameter-grid">';
-    if(model.type==='image'){
+    if(model.image_api==='grok'){
+      html+=select('size','图片分辨率',model.sizes)+select('ratio','画面比例',model.ratios);
+      if(model.qualities.length)html+=select('quality','画质',model.qualities);
+      html+=`<label>生成张数<input data-field="n" type="number" min="1" max="10" step="1" value="${d.n}"></label>`;
+    }
+    else if(model.type==='image'){
       html+=select('size','图片分辨率',model.sizes)+select('output_format','输出格式',model.output_formats);
       if(model.optimize_modes?.includes('fast'))html+=select('optimize_mode','提示词优化',model.optimize_modes);
       if(card.mode==='series')html+=`<label>${kling?'组图张数':'最多生成张数'}<input data-field="max_images" type="number" min="${kling?2:1}" max="${kling?10:15}" step="1" value="${d.max_images}"></label>`;

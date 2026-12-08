@@ -95,7 +95,9 @@ async def discover_models(key):
     models={}
     for item in items:
         if isinstance(item,dict) and isinstance(item.get('id'),str) and re.fullmatch(r'[a-zA-Z0-9_.:/-]{1,200}',item['id']):
-            entry = {'id': item['id'], 'type': item.get('type') if item.get('type') in ('image', 'video', 'llm') else None}
+            known = BY_ID.get('si:'+item['id'])
+            remote_type = item.get('type')
+            entry = {'id':item['id'], 'type':known['type'] if known else remote_type if remote_type in ('image','video','llm') else None}
             if entry['type'] == 'llm':
                 for field in ('context_window', 'context_length', 'max_input_tokens', 'max_output_tokens'):
                     limit = item.get(field)
@@ -454,6 +456,25 @@ def payload_for(model, mode, data):
         if mode in ('image','edit','reference') and not images:
             raise ValueError('请填写至少一张公网参考图片 URL')
         if mode=='reference' and len(images)<2:raise ValueError('多图融合请提供至少两张参考图')
+        if model.get('image_api') == 'grok':
+            ratio = data.get('ratio', model['default_ratio'])
+            quality = data.get('quality', 'auto')
+            count = data.get('n', 1)
+            if ratio not in model['ratios']:
+                raise ValueError('不支持的图片画面比例')
+            if model['qualities'] and quality not in model['qualities']:
+                raise ValueError('此模型不支持该画质')
+            if type(count) is not int or not 1 <= count <= 10:
+                raise ValueError('生成张数需为 1–10 的整数')
+            p.update(resolution=size, aspect_ratio=ratio, response_format='b64_json', n=count)
+            if model['qualities']:
+                p['quality'] = quality
+            sources = [{'type':'image_url','url':url} for url in images]
+            if len(sources) == 1:
+                p['image'] = sources[0]
+            elif sources:
+                p['images'] = sources
+            return p
         if model.get('image_api') == 'openai':
             output_format = data.get('output_format', 'png')
             quality = data.get('quality', 'auto')
@@ -813,7 +834,8 @@ class InferenceManager:
                     elif aliyun:
                         endpoint = aliyun_video.SUBMIT_PATH
                     elif body['type'] == 'image':
-                        endpoint = '/v1/images/edits' if model.get('image_api') == 'openai' and payload.get('images') else '/v1/images/generations'
+                        edits = model.get('image_api') in ('openai','grok') and (payload.get('image') or payload.get('images'))
+                        endpoint = '/v1/images/edits' if edits else '/v1/images/generations'
                     else:
                         endpoint = '/' + model['api_version'] + '/video/generate'
                     await self.mark_stage(job_id,body,'requesting_upstream',once=True)
@@ -956,6 +978,8 @@ async def submit(handler, project_id, data):
         fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr','aliyun_task_type')
         params={k:data[k] for k in fields if k in data}
         params.update({k:payload[k] for k in ('size','resolution','ratio','duration','generate_audio') if k in payload})
+        if model.get('image_api') == 'grok':
+            params.update(size=payload['resolution'], ratio=payload['aspect_ratio'], n=payload['n'])
         if model.get('native_api') == 'kling':
             settings = payload['settings']
             if card['type'] == 'image':

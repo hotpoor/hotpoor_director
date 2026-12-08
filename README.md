@@ -145,6 +145,7 @@ ComfyUI 默认没有账号保护，只向可信局域网开放，不需要路由
 | --- | --- | --- |
 | 图片 | Seedream 5 Pro、5 Pro EP、5 Lite、4.5 | 文生图、单张或多张公网参考图编辑；按模型选择分辨率档位 |
 | 图片 | GPT Image 1、1 mini、1.5、2、2.5 Sunburst / Flare（含已登记日期版本） | 文生图、单图编辑、多图融合；画质、尺寸、背景、PNG / JPEG / WebP、1–10 张 |
+| 图片 | `grok-imagine-image`、`grok-imagine-image-2.0` | 文生图、图片编辑、多图融合，最多 5 张参考图、每次生成 1–10 张 |
 | 视频 | 豆包 / Dreamina Seedance 2.0 Max、Fast Max、Mini Max、2.5 Max | 文生视频、首尾帧、多元素参考；480p / 720p、画幅、音频开关；2.0 为 4–15 秒，2.5 为 4–30 秒 |
 | 视频 | MiniMax H3 | 文生视频、参考图生视频、图片 / 视频 / 音频多元素参考；768P / 2K、4–15 秒 |
 | 视频 | 阿里云视频 `aliyun-video` | HappyWan / HappyWan Prime 支持文生、首帧或尾帧、多元素参考、编辑和延长。HappyHorse 1.0 / 1.1 按型号提供文生、首帧、参考图，另有 1.0 视频编辑型号。 |
@@ -169,6 +170,12 @@ service-inference 返回错误时区分内容安全审核拦截、已知参数�
 接口依据：用户提供的 [Seedream](https://console.service-inference.ai/docs/seedream)、[豆包 Seedance Max](https://console.service-inference.ai/docs/doubao-seedance-max)、[Dreamina Seedance Max](https://console.service-inference.ai/docs/seedance-max)、[MiniMax H3](https://console.service-inference.ai/docs/minimax) 文档。生成按服务商规则计费；设置里的连接测试仅查询任务列表，不触发生成。
 
 验证：`npm test`；`node_modules/.bin/electron scripts/smoke-inference.cjs` 使用独立临时数据库、测试 Key 和模拟云端响应，检查设置、四类模型生成路径、结果保存、视频 Range、自动保存与重开、窄窗口。测试不读取真实 Key，不调用付费生成接口。
+
+### Grok 模型
+
+启用具有 `grok-xai` 权限的 TokenMart 应用 AK 并刷新模型。Grok 4.3、4.5、4.6、4.7 和 `grok-4.20-multi-agent-0309` 在对话内可选。接口设为「自动」时，Multi-Agent 走 Responses，其余走 Chat Completions。
+
+两个 `grok-imagine-image` 系列模型在图片卡片可选。两者均提供 1K、2K 和画幅选项，2.0 还支持 1.5K 及画质选择。生成使用 `POST /v1/images/generations`，编辑使用 `POST /v1/images/edits`。单图通过 `image: {type: "image_url", url: "…"}` 传递，多图通过同结构的 `images` 数组传递。该应用 AK 目前未返回 Grok 视频型号。 [Grok 图片生成文档](https://docs.grok.com/developers/model-capabilities/images/generation) · [多图编辑文档](https://docs.grok.com/developers/model-capabilities/images/multi-image-editing)
 
 ### Seedream 创作模式
 

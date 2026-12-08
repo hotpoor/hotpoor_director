@@ -33,6 +33,43 @@ app.whenReady().then(async()=>{
     await wait("document.querySelector('#login-panel h2').textContent==='创建第一个账号'");
     await js(`window.smokeApi=async(path,body)=>{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;};void 0;`);
     await js(`(async()=>{await smokeApi('/api/setup',{login:'cloud-ui',password:'cloud-ui-password-123'});await smokeApi('/api/login',{login:'cloud-ui',password:'cloud-ui-password-123'});await window.directorStudio.enter(await smokeApi('/api/me'));})()`);
+    if(process.argv.includes('--grok-imagine')){
+      const key=await js("smokeApi('/api/settings/service-inference',{name:'Grok',api_key:'fake-ui-key-not-a-real-credential'}).then(x=>x.active_key_id)");
+      await js('directorStudio.refreshModels()');
+      await js("document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='Grok Imagine 验证';document.querySelector('#project-form').requestSubmit()");
+      await wait("!document.querySelector('#editor').hidden");
+      await js("document.querySelector('#add-image').click();document.querySelector('#fit-cards').click()");
+      await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
+      const id=await js("document.querySelector('[data-card]').dataset.card");
+      await js(`document.querySelector('[data-card="${id}"] [data-field=model]').focus(); directorEditing.claim('card:${id}');`);
+      await wait(`directorEditing.held().includes('card:${id}') && directorEditing.locks()['card:${id}']?.client===directorEditing.client`);
+      await js(`(()=>{
+        const card=document.querySelector('[data-card="${id}"]');
+        const set=(selector,value)=>{
+          const field=card.querySelector(selector);
+          field.value=value;
+          if(field.value!==value)throw Error('Unavailable '+selector+' '+value);
+          field.dispatchEvent(new Event('input',{bubbles:true}));
+          field.dispatchEvent(new Event('change',{bubbles:true}));
+        };
+        set('[data-model-source]','cloud');
+        set('[data-credential]','${key}');
+        set('[data-field=model]','si:grok-imagine-image');
+        if(card.querySelector('[data-field=quality]'))throw Error('Grok 1.0 has a quality selector');
+        set('[data-field=model]','si:grok-imagine-image-2.0');
+        card.querySelector('[data-mode=reference]').click();
+        set('[data-field=prompt]','合并两张参考图');
+        set('[data-field=size]','1.5k');
+        set('[data-field=quality]','medium');
+        set('[data-field=ratio]','3:2');
+        set('[data-field=image_urls]','https://cdn.example/a.png\\nhttps://cdn.example/b.png');
+        card.querySelector('.generate').click();
+      })()`);
+      await wait(`!!document.querySelector('[data-card="${id}"] .result-stage img')`);
+      console.log('Grok Imagine UI verified: two model variants, parameters, multi-image edit and stored result.');
+      win.destroy();
+      return;
+    }
     if(process.argv.includes('--aliyun-video')){
       const settings=await js("smokeApi('/api/settings/service-inference',{name:'Aliyun Video',api_key:'second-ui-key-not-real'})");
       await js('directorStudio.refreshModels()');

@@ -32,6 +32,18 @@ for remote in [
         ref_limit=16, output_formats=['png','jpeg','webp'], optimize_modes=[],
         qualities=['auto','low','medium','high'] + (['xhigh','max'] if remote.startswith('gpt-image-2.5-') else []),
         note='service-inference · GPT 生图；支持文字生成、参考图编辑及多图融合，按实际调用计费。'))
+for remote, sizes, qualities in (
+    ('grok-imagine-image', ['1k','2k'], []),
+    ('grok-imagine-image-2.0', ['1k','1.5k','2k'], ['auto','low','medium']),
+):
+    MODELS.append(dict(
+        id='si:'+remote, remote_model=remote, name=remote, provider=PROVIDER,
+        type='image', image_api='grok', modes=['text','image','reference'],
+        mode_labels={'text':'文生图', 'image':'图片编辑', 'reference':'多图融合'},
+        sizes=sizes, ref_limit=5, qualities=qualities, default_ratio='auto',
+        ratios=['auto','1:1','16:9','9:16','4:3','3:4','3:2','2:3','2:1','1:2','19.5:9','9:19.5','20:9','9:20','21:9','5:2'],
+        note='TokenMart · Grok Imagine 生图。可按顺序提供最多 5 张参考图。'))
+
 seedance_20_refs = dict(ref_limit=12)
 seedance_25_refs = dict(ref_limit=50, image_ref_limit=30, video_ref_limit=10, audio_ref_limit=10)
 seedance_flash_refs = dict(ref_limit=20, image_ref_limit=10, video_ref_limit=5, audio_ref_limit=5)

@@ -13,7 +13,7 @@ from tornado.web import HTTPError
 
 from backend import aliyun_video
 from backend.inference import (BY_ID, InferenceManager, InferenceSettingsHandler, InferenceTestHandler,
-    ProviderError, api, load_key, payload_for, public_url, save_key, serve_output, submit)
+    ProviderError, api, discover_models, load_key, payload_for, public_url, save_key, serve_output, submit)
 from backend.generation import CancelGenerationHandler, OutputHandler
 from backend.kling_native import submit_path
 
@@ -76,13 +76,42 @@ def test_all_documented_models_send_remote_ids_without_local_sampler_parameters(
     assert payload['model']==model['remote_model']
     assert not {'seed','steps','width','height','denoise'} & payload.keys()
     if model['type']=='image':
-        if model.get('image_api') == 'openai':
+        if model.get('image_api') == 'grok':
+            assert payload['resolution'] == '1k' and payload['aspect_ratio'] == 'auto'
+        elif model.get('image_api') == 'openai':
             assert 'response_format' not in payload
         else:
             assert payload['response_format']=='b64_json'
     else:
         assert payload['content']==[{'type':'text','text':'a film scene'}]
         assert payload['ratio']=='16:9'
+
+
+def test_grok_gateway_image_models_are_normalized_and_edit_routes_keep_reference_order(tmp_path):
+    records = [{'id':'grok-imagine-image','type':'llm'}, {'id':'grok-imagine-image-2.0','type':'llm'},
+               {'id':'grok-4.7','type':'llm'}]
+    with patch('backend.inference.api', AsyncMock(return_value={'data':records})):
+        assert [m['type'] for m in asyncio.run(discover_models(KEY))] == ['image','image','llm']
+    first, second = 'https://cdn.example.com/a.jpg', 'https://cdn.example.com/b.jpg'
+    legacy = payload_for(BY_ID['si:grok-imagine-image'], 'image', {'prompt':'Edit', 'image_urls':first})
+    assert legacy['image'] == {'type':'image_url','url':first} and 'quality' not in legacy
+
+    model_id = 'si:grok-imagine-image-2.0'
+    params = dict(prompt='Combine', image_urls=first+'\n'+second, size='1.5k', quality='medium', ratio='3:2', n=2)
+    payload = payload_for(BY_ID[model_id], 'reference', params)
+    assert payload == dict(model='grok-imagine-image-2.0', prompt='Combine', resolution='1.5k',
+                           aspect_ratio='3:2', n=2, quality='medium', response_format='b64_json',
+                           images=[{'type':'image_url','url':url} for url in (first,second)])
+    body = job(model_id, mode='reference', params=params)
+    job_id = '1'*32
+    config = {'data_dir':tmp_path}
+    save_key(config, KEY)
+    manager = InferenceManager(config, Pool({job_id:{'block_id':job_id,'body':body}}))
+    mock = AsyncMock(return_value={'data':[{'b64_json':base64.b64encode(PNG).decode()}]})
+    with patch('backend.inference.api', mock):
+        asyncio.run(manager.run(job_id, dict(body), payload))
+    mock.assert_awaited_once_with(KEY, '/v1/images/edits', payload)
+    assert body['status'] == 'completed' and (tmp_path/'generated'/(job_id+'-0.png')).read_bytes() == PNG
 
 
 def test_seedance_order_and_first_last_frame_roles():

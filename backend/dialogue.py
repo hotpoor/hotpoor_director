@@ -21,13 +21,16 @@ PENDING_TIMEOUT_MS = 330000
 
 
 def language_models(items):
-    return [m for m in items or [] if m.get('type') == 'llm']
+    return [m for m in items or [] if m.get('type') == 'llm' and 'si:'+m['id'] not in inference.BY_ID]
 
 
 def endpoint(model, protocol='auto'):
     if protocol not in ('auto', 'chat', 'responses'):
         raise HTTPError(400, reason='对话接口类型不正确')
-    return '/v1/responses' if protocol == 'responses' or protocol == 'auto' and model.startswith('gpt-6') else '/v1/chat/completions'
+    multi_agent = model == 'grok-4.20-multi-agent-0309'
+    if multi_agent and protocol == 'chat':
+        raise HTTPError(400, reason='Grok Multi-Agent 请使用自动或 Responses 接口')
+    return '/v1/responses' if protocol == 'responses' or protocol == 'auto' and (multi_agent or model.startswith('gpt-6')) else '/v1/chat/completions'
 
 
 def command_tool(allowed_paths=None):

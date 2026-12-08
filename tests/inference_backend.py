@@ -134,6 +134,10 @@ async def fake_api(key,path,data=None):
         if not data.get('options',{}).get('external_task_id') or data['settings'].get('dynamic_range')!='hdr':
             raise inference.ProviderError('Kling fixture did not receive the task ID and HDR settings')
         return {'code':0,'data':{'id':'native-video','status':'submitted'}}
+    if path == '/v1/images/edits' and data.get('model') == 'grok-imagine-image-2.0':
+        assert data['resolution'] == '1.5k' and data['quality'] == 'medium' and data['aspect_ratio'] == '3:2'
+        assert data['images'] == [{'type':'image_url','url':f'https://cdn.example/{letter}.png'} for letter in ('a','b')]
+        return {'data':[{'b64_json':base64.b64encode((Path(__file__).resolve().parents[1]/'assets/icon.png').read_bytes()).decode()}]}
     if path == inference.aliyun_video.SUBMIT_PATH:
         expected = {
             'model':'happywan-prime',
