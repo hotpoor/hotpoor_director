@@ -1,6 +1,6 @@
 ---
 name: service-inference-video
-description: 使用 service-inference（TokenMart）生成视频，配置应用 AK 与管理 AK，按 Hotpoor Director 的方式直传参考文件到七牛、OSS 或 COS，并编写 Seedance 和 MiniMax H3 多模态视频提示词。适用于复用视频 API 或排查上传、任务查询和费用绑定；不用于本地 ComfyUI 推理。
+description: 使用 service-inference（TokenMart）生成视频，配置应用 AK 与管理 AK，按 Hotpoor Director 的方式直传参考文件到七牛、OSS 或 COS，并使用 Seedance、MiniMax H3 和阿里云视频模型。适用于复用视频 API 或排查上传、任务查询和费用绑定。
 ---
 
 # service-inference 视频生成

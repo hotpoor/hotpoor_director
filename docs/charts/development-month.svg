@@ -4,7 +4,7 @@
 <rect width="100%" height="100%" rx="12" fill="#ffffff" stroke="#d1d9e0"/>
 <g font-family="Arial, PingFang SC, Microsoft YaHei, sans-serif" fill="#1f2328">
 <text x="28" y="36" font-size="20" font-weight="600">2026 年 12 月 · 开发活动</text>
-<text x="28" y="61" font-size="12" fill="#59636e">记录截至 2026-12-01 · 每格一天</text>
+<text x="28" y="61" font-size="12" fill="#59636e">记录截至 2026-12-08 · 每格一天</text>
 <text x="54" y="88" text-anchor="middle" font-size="12" fill="#59636e">周一</text>
 <text x="122" y="88" text-anchor="middle" font-size="12" fill="#59636e">周二</text>
 <text x="190" y="88" text-anchor="middle" font-size="12" fill="#59636e">周三</text>
@@ -17,33 +17,34 @@
 <text x="103" y="116" font-size="11" fill="#1f2328">1</text>
 <text x="123" y="137" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">1</text>
 </g>
-<g><title>2026-12-02：晚于最新记录日期</title>
-<rect x="164" y="101" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-02：0 条开发记录</title>
+<rect x="164" y="101" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="171" y="116" font-size="11" fill="#1f2328">2</text>
 </g>
-<g><title>2026-12-03：晚于最新记录日期</title>
-<rect x="232" y="101" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-03：0 条开发记录</title>
+<rect x="232" y="101" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="239" y="116" font-size="11" fill="#1f2328">3</text>
 </g>
-<g><title>2026-12-04：晚于最新记录日期</title>
-<rect x="300" y="101" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-04：0 条开发记录</title>
+<rect x="300" y="101" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="307" y="116" font-size="11" fill="#1f2328">4</text>
 </g>
-<g><title>2026-12-05：晚于最新记录日期</title>
-<rect x="368" y="101" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-05：0 条开发记录</title>
+<rect x="368" y="101" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="375" y="116" font-size="11" fill="#1f2328">5</text>
 </g>
-<g><title>2026-12-06：晚于最新记录日期</title>
-<rect x="436" y="101" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-06：0 条开发记录</title>
+<rect x="436" y="101" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="443" y="116" font-size="11" fill="#1f2328">6</text>
 </g>
-<g><title>2026-12-07：晚于最新记录日期</title>
-<rect x="28" y="159" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-07：0 条开发记录</title>
+<rect x="28" y="159" width="54" height="48" rx="5" fill="#ebedf0" stroke="#d1d9e0"/>
 <text x="35" y="174" font-size="11" fill="#1f2328">7</text>
 </g>
-<g><title>2026-12-08：晚于最新记录日期</title>
-<rect x="96" y="159" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
+<g><title>2026-12-08：1 条开发记录</title>
+<rect x="96" y="159" width="54" height="48" rx="5" fill="#9be9a8" stroke="#d1d9e0"/>
 <text x="103" y="174" font-size="11" fill="#1f2328">8</text>
+<text x="123" y="195" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">1</text>
 </g>
 <g><title>2026-12-09：晚于最新记录日期</title>
 <rect x="164" y="159" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
@@ -137,9 +138,9 @@
 <rect x="232" y="333" width="54" height="48" rx="5" fill="#ffffff" stroke="#d1d9e0" stroke-dasharray="3 3"/>
 <text x="239" y="348" font-size="11" fill="#1f2328">31</text>
 </g>
-<text x="540" y="136" font-size="36" font-weight="600">1</text>
+<text x="540" y="136" font-size="36" font-weight="600">2</text>
 <text x="540" y="159" font-size="13" fill="#59636e">本月开发记录</text>
-<text x="540" y="207" font-size="28" font-weight="600">1</text>
+<text x="540" y="207" font-size="28" font-weight="600">2</text>
 <text x="540" y="230" font-size="13" fill="#59636e">有记录的日期</text>
 <text x="540" y="272" font-size="12" fill="#59636e">格子上方：日期</text>
 <text x="540" y="292" font-size="12" fill="#59636e">格子下方：记录条数</text>

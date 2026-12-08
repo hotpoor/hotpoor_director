@@ -16,7 +16,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 import tornado.web
 
 from backend.inference_models import BY_ID, PROVIDER
-from backend import kling_native
+from backend import aliyun_video, kling_native
 from backend.workspace import PrivateHandler, owned, ID
 from backend.cloud_storage import TTL, StorageError, StorageProfileChanged
 from backend.billing import reported_cost, job_cost, log_charges
@@ -172,10 +172,11 @@ def provider_error_message(status, body=None, headers=None, key=''):
     except (ValueError, TypeError):
         pass
     error = payload.get('error')
-    detail = error if isinstance(error, dict) else {}
+    detail = error if isinstance(error, dict) else payload
     codes = {str(detail.get(field, '')).lower() for field in ('code', 'upstream_code', 'type')}
     text = detail.get('message', '')
-    moderation = bool(codes & {'moderation_blocked', 'content_policy_violation', 'safety_violation', 'safety_violations'})
+    moderation = bool(codes & {'moderation_blocked', 'content_policy_violation', 'safety_violation', 'safety_violations',
+                               'datainspectionfailed', 'ipinfringementsuspect'})
     if isinstance(text, str):
         moderation = moderation or 'rejected by the safety system' in text.lower() or 'safety_violations=' in text.lower()
     if moderation and status in (200, 400, 403, 422):
@@ -195,11 +196,14 @@ def provider_error_message(status, body=None, headers=None, key=''):
 
 
 async def api(key, path, data=None):
+    headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
+               'User-Agent': 'Hotpoor-Director/0.1'}
+    if path == aliyun_video.SUBMIT_PATH:
+        headers['X-DashScope-Async'] = 'enable'
     try:
         response = await AsyncHTTPClient().fetch(HTTPRequest(BASE_URL + path,
             method='GET' if data is None else 'POST',
-            headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
-                     'User-Agent': 'Hotpoor-Director/0.1'},
+            headers=headers,
             body=None if data is None else json.dumps(data), connect_timeout=20,
             request_timeout=300 if data is not None else 45, follow_redirects=False))
     except HTTPClientError as error:
@@ -238,6 +242,9 @@ async def query_generation_task(key, model, task_id):
     if model.get('native_api') == 'kling':
         response = await api(key, kling_native.query_path(task_id))
         return {'task': kling_native.task_response(response, task_id)}
+    if model.get('native_api') == 'aliyun-video':
+        response = await api(key, aliyun_video.query_path(task_id))
+        return {**response, 'task': aliyun_video.task_response(response)}
     return await api(key, '/' + model['api_version'] + '/video/tasks/' + quote(task_id, safe=''))
 
 
@@ -436,6 +443,8 @@ def payload_for(model, mode, data):
         raise ValueError('模型不支持此模式')
     if model.get('native_api') == 'kling':
         return kling_native.payload(model, mode, data)
+    if model.get('native_api') == 'aliyun-video':
+        return aliyun_video.payload(model, mode, data, urls)
     p = {'model': model['remote_model'], 'prompt': prompt}
     images = urls(data, 'image_urls', model.get('image_ref_limit',model['ref_limit'])) if mode != 'text' else []
     if model['type'] == 'image':
@@ -607,7 +616,7 @@ def remote_progress(task):
 
 
 class InferenceManager:
-    poll_intervals = {'v1': 15, 'v2': 10, 'kling': 10}
+    poll_intervals = {'v1': 15, 'v2': 10, 'kling': 10, 'aliyun-video': 15}
 
     def __init__(self, config, pool):
         self.config, self.pool = config, pool
@@ -788,6 +797,7 @@ class InferenceManager:
                     await self.update(job_id, **pinned)
             model = BY_ID[body['model']]
             kling = model.get('native_api') == 'kling'
+            aliyun = model.get('native_api') == 'aliyun-video'
             if payload is not None:
                 async with self.slots:
                     await self.update(job_id,status='running')
@@ -800,6 +810,8 @@ class InferenceManager:
                     if kling:
                         endpoint = kling_native.submit_path(model, body['mode'])
                         payload = {**payload, 'options': {'external_task_id': job_id}}
+                    elif aliyun:
+                        endpoint = aliyun_video.SUBMIT_PATH
                     elif body['type'] == 'image':
                         endpoint = '/v1/images/edits' if model.get('image_api') == 'openai' and payload.get('images') else '/v1/images/generations'
                     else:
@@ -815,7 +827,15 @@ class InferenceManager:
                 if body['type']=='image' and not kling:
                     await self.complete(job_id,body,response.get('data'),response.get('usage'))
                     return
-                task = kling_native.task_response(response) if kling else response.get('task',{})
+                if kling:
+                    task = kling_native.task_response(response)
+                elif aliyun:
+                    try:
+                        task = aliyun_video.task_response(response)
+                    except ValueError:
+                        raise ProviderError('提交响应未返回可识别的任务；请在服务控制台确认，勿重复提交') from None
+                else:
+                    task = response.get('task',{})
                 remote_id = task.get('id')
                 if not isinstance(remote_id,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,200}',remote_id):
                     raise ProviderError('提交响应未返回任务 ID；请在服务控制台确认，勿重复提交')
@@ -933,7 +953,7 @@ async def submit(handler, project_id, data):
             except ProviderError as error:raise tornado.web.HTTPError(502,reason=str(error))
         if model['remote_model'] not in {m['id'] for m in credential['models']}:raise tornado.web.HTTPError(403,reason='所选 AK 的模型列表不包含此模型，请在卡片选择其他 AK 或模型')
         # Explicit allowlist keeps credentials and arbitrary client fields out of history.
-        fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr')
+        fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr','aliyun_task_type')
         params={k:data[k] for k in fields if k in data}
         params.update({k:payload[k] for k in ('size','resolution','ratio','duration','generate_audio') if k in payload})
         if model.get('native_api') == 'kling':
@@ -943,6 +963,12 @@ async def submit(handler, project_id, data):
             else:
                 params.update(resolution=settings['resolution'], ratio=settings.get('aspect_ratio','adaptive'),
                               duration=settings.get('duration', -1))
+        if model.get('native_api') == 'aliyun-video':
+            settings = payload['parameters']
+            params.update(resolution=settings['resolution'].lower(),
+                          ratio=settings.get('ratio', 'adaptive'), duration=settings.get('duration', -1))
+            if 'audio' in settings:
+                params['generate_audio'] = settings['audio']
         actor = getattr(handler, 'user', {'user_id': handler.owner})
         body=dict(provider=PROVIDER,kind='generation',credential_owner=config.get('cloud_owner',actor['user_id']),created_by=actor,credential_id=credential['id'],credential_name=credential['name'],owner_id=handler.owner,project_id=project_id,card_id=card['id'],
                   type=card['type'],model=model['id'],mode=data['mode'],params=params,refs=[],ref_info={},

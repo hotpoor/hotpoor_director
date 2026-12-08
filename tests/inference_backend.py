@@ -134,6 +134,20 @@ async def fake_api(key,path,data=None):
         if not data.get('options',{}).get('external_task_id') or data['settings'].get('dynamic_range')!='hdr':
             raise inference.ProviderError('Kling fixture did not receive the task ID and HDR settings')
         return {'code':0,'data':{'id':'native-video','status':'submitted'}}
+    if path == inference.aliyun_video.SUBMIT_PATH:
+        expected = {
+            'model':'happywan-prime',
+            'input':{'prompt':'向后延长原镜头', 'media':[{'type':'reference_video', 'url':'https://cdn.example/source.mp4'}]},
+            'parameters':dict(resolution='720P', ratio='adaptive', reference_task_type='extend', duration=12, audio=True),
+        }
+        if data != expected:
+            raise inference.ProviderError(f'Unexpected Aliyun smoke-test payload: {data!r}')
+        return {'output':{'task_id':'aliyun-video-task', 'task_status':'PENDING'}}
+    if path == inference.aliyun_video.TASK_PATH + 'aliyun-video-task':
+        assert data is None
+        return {'output':{'task_id':'aliyun-video-task', 'task_status':'SUCCEEDED',
+                          'video_url':'https://fixture.example/video.mp4'},
+                'usage':{'output_video_duration':12}}
     if path=='/tasks?task_ids=native-video' and data is None:
         return {'code':0,'data':[{'id':'native-video','status':'succeeded',
                                  'outputs':[{'type':'video','url':'https://fixture.example/video.mp4'}],
@@ -179,7 +193,7 @@ inference.download_memory=fake_download_memory
 inference.api=fake_api
 management.api=fake_api
 inference.download=fake_download
-inference.InferenceManager.poll_intervals={'v1':.05,'v2':.05,'kling':.05}
+inference.InferenceManager.poll_intervals = dict.fromkeys(inference.InferenceManager.poll_intervals, .05)
 # Cloud-storage smoke tests exercise real signing; external object services are simulated.
 from backend import cloud_storage
 from types import SimpleNamespace

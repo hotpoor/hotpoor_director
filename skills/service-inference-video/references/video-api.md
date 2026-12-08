@@ -63,7 +63,48 @@ Director 接入豆包和 Dreamina 的 2.0 Max、Fast Max、Mini Max、2.5 Max，
 
 工作台接入时长 4–15 秒、768P/2K；图片最多 9、视频最多 3、音频最多 3、混合最多 12。音频必须伴随图片或视频，并选择多元素参考模式。H3 使用 `<Picture 1>` / `<Video 1>` / `<Audio 1>`，不要沿用 Seedance 的 `@Image1`。Director 不给 H3 发送 Seedance 专用的 `generate_audio`。视频/音频时长、编码和文件大小还需按上游限制检查。
 
-## 响应、轮询和恢复
+## 阿里云视频 aliyun-video
+
+用具有 `aliyun-video` 权限的 TokenMart 应用 AK 调用。先通过 `GET /v1/models` 核对模型 ID 和费率。Director 在桌面和线上按所选 AK 的实际可用型号展示。
+
+| 模型 ID | 输入与用途 | 分辨率与时长 |
+| --- | --- | --- |
+| `happywan`、`happywan-prime` | 文生视频、首帧或尾帧、图/视频/音频参考、编辑和延长 | 480p、720p、1080p，2–45 秒或智能时长 |
+| `happyhorse-1.0-t2v`、`happyhorse-1.1-t2v` | 文生视频 | 1.0 支持 720p / 1080p，1.1 增加 480p，3–15 秒 |
+| `happyhorse-1.0-i2v`、`happyhorse-1.1-i2v` | 一张首帧图片，输出画幅随首帧 | 同版本文生视频 |
+| `happyhorse-1.0-r2v`、`happyhorse-1.1-r2v` | 1–9 张参考图，用 `[Image 1]` 等标记引用 | 同版本文生视频 |
+| `happyhorse-1.0-video-edit` | 一段原视频，可加最多 5 张参考图 | 720p / 1080p，随原片，最长 15 秒 |
+
+提交用 `POST /api/v1/services/aigc/video-generation/video-synthesis`，加上请求头 `X-DashScope-Async: enable`。分辨率在 `parameters.resolution` 中使用大写 `P`。HappyWan 多元素参考示例：
+
+```json
+{
+  "model": "happywan",
+  "input": {
+    "prompt": "Image 1 中的陶瓷杯置于木桌上，按 Video 1 的速度缓慢推进。",
+    "media": [
+      {"type": "reference_image", "url": "https://assets.example.com/cup.png"},
+      {"type": "reference_video", "url": "https://assets.example.com/camera.mp4"}
+    ]
+  },
+  "parameters": {
+    "reference_task_type": "reference",
+    "resolution": "720P",
+    "ratio": "16:9",
+    "duration": 5,
+    "audio": false
+  }
+}
+```
+
+- HappyWan 允许首帧、尾帧或两者一起传。使用 `first_frame` / `last_frame`，`reference_task_type` 为 `auto`。多元素参考最多 50 张图、10 段视频和 10 段音频，按类型分别用 `Image 1`、`Video 1`、`Audio 1` 编号。参考视频和音频各自总时长上限为 45 秒。
+- HappyWan 编辑或延长时，将原视频作为 `reference_video`，画幅使用 `adaptive`。编辑使用 `reference_task_type: "edit"` 和 `duration: -1`。延长使用 `reference_task_type: "extend"`，在提示词里写明续接方向。
+- HappyHorse 首帧使用 `first_frame`，参考图使用 `reference_image`。HappyHorse 编辑的原片类型为 `video`，支持搭配 `reference_image`，由上游决定画幅和时长。
+- 保存 `output.task_id`，每约 15 秒用同一应用 AK 请求 `GET /api/v1/tasks/<task_id>`。成功为 `output.task_status: "SUCCEEDED"`，从 `output.video_url` 下载成片。失败、取消或 `UNKNOWN` 均结束轮询。使用返回的 `usage` 记录用量，成片链接应及时转存。
+
+请求字段和素材规格见 [阿里云 HappyWan API](https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference) 和 [阿里云 HappyHorse API](https://help.aliyun.com/en/model-studio/happyhorse-api-reference/)。
+
+## Seedance 与 H3 的响应、轮询和恢复
 
 Director 期望提交返回 `{"task":{"id":"...","status":"pending"}}`；此时只是受理，并未生成完成。保存 task.id 后用同一模型对应版本 GET 查询，Seedance 通常每 10 秒、H3 每 15 秒；Director 准备阶段可缩短到每 2 秒。自己实现时设置整体等待期限，到期返回任务 ID 供续查，不重新提交。
 

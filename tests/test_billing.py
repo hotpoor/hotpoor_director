@@ -77,7 +77,8 @@ def test_cost_query_uses_original_key_and_keeps_known_bill_when_not_returned(tmp
     body['status'] = 'completed'
     row = {'body': body}
     manager = SimpleNamespace(update=AsyncMock())
-    h = SimpleNamespace(jobs=None, owner='owner', settings={'config': config, 'inference_manager': manager}, finish=Mock())
+    h = SimpleNamespace(jobs=None, owner='owner', team_resources=None,
+                        settings={'config': config, 'inference_manager': manager}, finish=Mock())
     with patch('backend.inference.owned', AsyncMock(return_value=row)), patch('backend.inference.api', AsyncMock(return_value={'task': {'status': 'completed'}})) as api:
         asyncio.run(InferenceCostHandler.post(h, 'a'))
     api.assert_awaited_once_with(KEY, '/v2/video/tasks/mvt-example')
@@ -88,7 +89,8 @@ def test_cost_query_uses_original_key_and_keeps_known_bill_when_not_returned(tmp
 
 def test_cost_query_does_not_use_another_cloud_owners_key(tmp_path):
     body = job(remote_task_id='mvt-example', credential_owner='other'); body['status'] = 'completed'
-    h = SimpleNamespace(jobs=None, owner='owner', settings={'config': {'data_dir': tmp_path, 'cloud_owner': 'owner'}}, finish=Mock())
+    h = SimpleNamespace(jobs=None, owner='owner', team_resources=None,
+                        settings={'config': {'data_dir': tmp_path, 'cloud_owner': 'owner'}}, finish=Mock())
     with patch('backend.inference.owned', AsyncMock(return_value={'body': body})), patch('backend.inference.api', AsyncMock()) as api, pytest.raises(HTTPError) as error:
         asyncio.run(InferenceCostHandler.post(h, 'a'))
     assert error.value.status_code == 403

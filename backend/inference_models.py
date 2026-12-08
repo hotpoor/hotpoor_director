@@ -65,6 +65,34 @@ for remote in ('wan3.0-video', 'wan3.0-video-prime'):
         default_duration=5, min_duration=2, max_duration=30, ref_limit=20, image_ref_limit=10,
         video_ref_limit=5, audio_ref_limit=5,
         note='参考素材按类型编号：图1、视频1、音频1。带参考视频时，输入与输出总时长最多 30 秒。'))
+happywan_ratios = ['16:9','4:3','1:1','3:4','9:16','21:9','adaptive']
+for remote in ('happywan', 'happywan-prime'):
+    MODELS.append(dict(
+        id='si:'+remote, remote_model=remote, name=remote, provider=PROVIDER,
+        type='video', modes=['text','image','reference','edit'], native_api='aliyun-video', api_version='aliyun-video',
+        mode_labels={'text':'文生视频', 'image':'首帧 / 尾帧生视频', 'reference':'多元素参考生视频', 'edit':'视频编辑 / 延长'},
+        resolutions=['480p','720p','1080p'], default_resolution='720p', ratios=happywan_ratios,
+        default_duration=5, min_duration=2, max_duration=45, ref_limit=70,
+        image_ref_limit=50, video_ref_limit=10, audio_ref_limit=10,
+        aliyun_all_in_one=True,
+        note='TokenMart · 阿里云视频。参考素材按类型分别用 Image 1、Video 1、Audio 1 编号。'))
+
+for version, variants in (('1.0', ('t2v','i2v','r2v','video-edit')), ('1.1', ('t2v','i2v','r2v'))):
+    for variant in variants:
+        remote = f'happyhorse-{version}-{variant}'
+        mode = {'t2v':'text', 'i2v':'image', 'r2v':'reference', 'video-edit':'edit'}[variant]
+        ratios = ['16:9','4:3','1:1','3:4','9:16','21:9','4:5','5:4','9:21'] if mode in ('text','reference') else []
+        images = {'text':0, 'image':1, 'reference':9, 'edit':5}[mode]
+        MODELS.append(dict(
+            id='si:'+remote, remote_model=remote, name=remote, provider=PROVIDER,
+            type='video', modes=[mode], native_api='aliyun-video', api_version='aliyun-video',
+            mode_labels={'text':'文生视频', 'image':'首帧生视频', 'reference':'参考图生视频', 'edit':'视频编辑'},
+            resolutions=['720p','1080p'] if version=='1.0' else ['480p','720p','1080p'],
+            default_resolution='720p', ratios=ratios,
+            default_duration=5, min_duration=3, max_duration=15, ref_limit=images+(mode=='edit'),
+            image_ref_limit=images, video_ref_limit=1 if mode=='edit' else 0, audio_ref_limit=0,
+            note='TokenMart · 阿里云视频。多张参考图按顺序用 [Image 1]、[Image 2] 编号。'))
+
 for suffix, region in (('', '国际站'), ('-cn', '国内站')):
     for version, resolutions, default, maximum, audio, last_frame, omni in (
         ('4.0', ['720p','1080p','4k'], '1080p', 30, 'always', True, True),

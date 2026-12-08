@@ -135,7 +135,7 @@ ComfyUI 默认没有账号保护，只向可信局域网开放，不需要路由
 
 ### service-inference 云端图片与视频生成
 
-面向其他开发者的独立 [视频生成 Skill](skills/service-inference-video/SKILL.md)：包含应用 / 管理 AK 区别、云存储直传、Seedance / H3 请求与提示词示例，可整目录复制使用。
+面向其他开发者的独立 [视频生成 Skill](skills/service-inference-video/SKILL.md)包含应用与管理 AK 的区别、云存储直传，以及 Seedance、H3 和阿里云视频的请求示例。
 
 项目列表右上角的 **service-inference 设置** 提供 API Key 保存、替换、清除和只读连接测试。接口使用一个 `Authorization: Bearer` API Key，不需要额外的 Secret。密钥保存在有效数据目录下的隐藏文件 `.service-inference.json`（源码默认 `.local/.service-inference.json`），文件权限为当前用户读写；普通配置读取不回显 Key；只有用户点击「显示 AK / 复制 AK」时才通过已认证接口读取。此目录已被 Git 忽略。所有生成请求由后端发送，不在画布或历史中保存密钥。被活跃云端任务使用的 Key 暂不能替换或删除。
 
@@ -147,7 +147,10 @@ ComfyUI 默认没有账号保护，只向可信局域网开放，不需要路由
 | 图片 | GPT Image 1、1 mini、1.5、2、2.5 Sunburst / Flare（含已登记日期版本） | 文生图、单图编辑、多图融合；画质、尺寸、背景、PNG / JPEG / WebP、1–10 张 |
 | 视频 | 豆包 / Dreamina Seedance 2.0 Max、Fast Max、Mini Max、2.5 Max | 文生视频、首尾帧、多元素参考；480p / 720p、画幅、音频开关；2.0 为 4–15 秒，2.5 为 4–30 秒 |
 | 视频 | MiniMax H3 | 文生视频、参考图生视频、图片 / 视频 / 音频多元素参考；768P / 2K、4–15 秒 |
+| 视频 | 阿里云视频 `aliyun-video` | HappyWan / HappyWan Prime 支持文生、首帧或尾帧、多元素参考、编辑和延长。HappyHorse 1.0 / 1.1 按型号提供文生、首帧、参考图，另有 1.0 视频编辑型号。 |
 | 视频 / 图片 | Kling 国际站 / 国内站 | 视频支持按型号选择文生、首尾帧、全能参考或视频编辑；Image 4.0 支持文生图、图片参考和组图 |
+
+桌面和网页版都可以在「service-inference 设置 → 应用 AK」添加具有 `aliyun-video` 权限的 TokenMart 应用 AK，启用后点「刷新模型」，再在视频卡片选择这把 AK 和模型。HappyWan 支持 480p、720p、1080p 以及 2–45 秒，支持智能时长。HappyHorse 1.0 提供 720p / 1080p，1.1 增加 480p，生成时长为 3–15 秒。HappyHorse 编辑型号按原片决定时长。 [完整模型列表与请求示例](skills/service-inference-video/references/video-api.md#阿里云视频-aliyun-video)
 
 Kling 通过 TokenMart 的原生 API 接入。国际站和国内站分别绑定自己的生成 AK，国内站模型 ID 带 `-cn`。卡片根据所选 AK 的模型列表开放相应型号。Native 图片和视频统一轮询任务接口，提交成功后可在重启后继续查询。费用按 TokenMart 账单记录，任务查询中的时长属于用量。国内站参考素材链接须从中国大陆可访问。 [国际站接口](https://console.service-inference.ai/docs/kling-native) · [国内站接口](https://console.service-inference.ai/docs/kling-cn-native)
 

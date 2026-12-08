@@ -11,6 +11,7 @@ import pytest
 from tornado.httpclient import HTTPClientError
 from tornado.web import HTTPError
 
+from backend import aliyun_video
 from backend.inference import (BY_ID, InferenceManager, InferenceSettingsHandler, InferenceTestHandler,
     ProviderError, api, load_key, payload_for, public_url, save_key, serve_output, submit)
 from backend.generation import CancelGenerationHandler, OutputHandler
@@ -52,6 +53,20 @@ def test_h3_video_and_audio_reference_without_image_is_allowed():
 
 @pytest.mark.parametrize('model',list(BY_ID.values()),ids=list(BY_ID))
 def test_all_documented_models_send_remote_ids_without_local_sampler_parameters(model):
+    if model.get('native_api') == 'aliyun-video':
+        mode = model['modes'][0]
+        media = {
+            'text': {},
+            'image': {'first_frame':'https://cdn.example.com/frame.png'},
+            'reference': {'image_urls':'https://cdn.example.com/ref.png'},
+            'edit': {'video_urls':'https://cdn.example.com/source.mp4'},
+        }
+        payload = payload_for(model, mode, dict(prompt='a film scene', duration=5, **media[mode]))
+        assert payload['model'] == model['remote_model']
+        assert payload['input']['prompt'] == 'a film scene'
+        assert payload['parameters']['resolution'] == '720P'
+        assert not {'seed','steps','width','height','denoise'} & payload['parameters'].keys()
+        return
     payload=payload_for(model,'text',{'prompt':'a film scene','duration':5})
     if model.get('native_api') == 'kling':
         assert submit_path(model, 'text').rsplit('/', 1)[1] == model['remote_model']
@@ -289,6 +304,85 @@ def test_kling_native_tasks_finish_and_resume_without_a_duplicate_submission(tmp
     assert [call.args[1] for call in mock.await_args_list] == ([] if resumed else [endpoint]) + ['/tasks?task_ids='+task_id]
     if not resumed:
         assert mock.await_args_list[0].args[2]['options'] == {'external_task_id':job_id}
+
+
+def test_aliyun_video_uses_model_specific_media_and_edit_settings():
+    model = BY_ID['si:happywan']
+    image = 'https://cdn.example.com/frame.jpg'
+    video = 'https://cdn.example.com/source.mp4'
+    audio = 'https://cdn.example.com/voice.wav'
+    tail = payload_for(model, 'image', dict(prompt='End on the image', last_frame=image))
+    assert tail['input']['media'] == [{'type':'last_frame', 'url':image}]
+    assert tail['parameters']['ratio'] == 'adaptive'
+    all_media = payload_for(model, 'reference', dict(prompt='Use Image 1 and Audio 1', image_urls=image,
+                            video_urls=video, audio_urls=audio, duration=45, generate_audio=False))
+    assert all_media['input']['media'] == [
+        {'type':'reference_image', 'url':image}, {'type':'reference_video', 'url':video},
+        {'type':'reference_audio', 'url':audio},
+    ]
+    assert all_media['parameters'] == dict(resolution='720P', ratio='16:9', duration=45,
+                                           reference_task_type='reference', audio=False)
+    for operation, duration in [('edit', -1), ('extend', 6)]:
+        data = dict(prompt='Continue the scene', video_urls=video, aliyun_task_type=operation, duration=6)
+        edit = payload_for(model, 'edit', data)
+        assert edit['input']['media'] == [{'type':'reference_video', 'url':video}]
+        assert edit['parameters']['reference_task_type'] == operation
+        assert edit['parameters']['duration'] == duration and edit['parameters']['ratio'] == 'adaptive'
+    horse = payload_for(BY_ID['si:happyhorse-1.0-video-edit'], 'edit',
+                       dict(prompt='Change the coat', video_urls=video, image_urls=image))
+    assert horse['input']['media'] == [{'type':'video', 'url':video}, {'type':'reference_image', 'url':image}]
+    assert horse['parameters'] == {'resolution':'720P'}
+
+
+@pytest.mark.parametrize('model,mode,data', [
+    ('happywan', 'text', {'duration':46}),
+    ('happywan', 'text', {'duration':True}),
+    ('happywan', 'reference', {'image_urls':'\n'.join(['https://cdn.example.com/frame.jpg']*51)}),
+    ('happyhorse-1.0-t2v', 'text', {'resolution':'480p'}),
+    ('happyhorse-1.1-i2v', 'image', {'last_frame':'https://cdn.example.com/frame.jpg'}),
+    ('happyhorse-1.1-r2v', 'reference', {'video_urls':'https://cdn.example.com/source.mp4'}),
+    ('happyhorse-1.0-video-edit', 'edit', {}),
+])
+def test_aliyun_video_rejects_invalid_options(model, mode, data):
+    with pytest.raises(ValueError):
+        payload_for(BY_ID['si:'+model], mode, {'prompt':'Film scene', **data})
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+def test_aliyun_native_task_archival_and_resume(tmp_path, resumed):
+    config = {'data_dir':tmp_path}
+    save_key(config, KEY)
+    job_id = '1'*32
+    task_id = 'abc-123'
+    body = job('si:happywan-prime', mode='text', params={'prompt':'A scene'})
+    responses = [{'output':{'task_id':task_id, 'task_status':'PENDING'}}]
+    if resumed:
+        body['remote_task_id'] = task_id
+        responses.clear()
+    responses.append({'output':{'task_id':task_id, 'task_status':'SUCCEEDED',
+                     'video_url':'https://cdn.example.com/output.mp4'}, 'usage':{'output_video_duration':5}})
+    mock = AsyncMock(side_effect=responses)
+    pool = Pool({job_id:{'block_id':job_id, 'body':body}})
+    manager = InferenceManager(config, pool)
+
+    async def download_result(url, destination):
+        assert url == 'https://cdn.example.com/output.mp4'
+        destination.write_bytes(b'fixture')
+
+    with patch('backend.inference.api', mock), patch('backend.inference.download', side_effect=download_result):
+        asyncio.run(manager.run(job_id, dict(body), None if resumed else payload_for(BY_ID[body['model']], 'text', body['params'])))
+    assert body['status'] == 'completed' and body['remote_task_id'] == task_id
+    assert body['usage']['output_video_duration'] == 5
+    assert (tmp_path/'generated'/(job_id+'-0.mp4')).read_bytes() == b'fixture'
+    assert [call.args[1] for call in mock.await_args_list] == (
+        ([] if resumed else [aliyun_video.SUBMIT_PATH]) + [aliyun_video.TASK_PATH+task_id]
+    )
+
+
+def test_aliyun_expired_task_is_terminal():
+    assert aliyun_video.task_response({'output':{'task_id':'abc', 'task_status':'UNKNOWN'}}) == {
+        'id':'abc', 'status':'failed',
+    }
 
 
 def test_start_resumes_only_known_remote_ids(tmp_path):

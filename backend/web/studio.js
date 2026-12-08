@@ -236,6 +236,14 @@
       if(!spec.kling_last_frame)current.last_frame='';
       if(current.resolution==='720p')current.kling_hdr=false;
     }
+    if(spec?.native_api==='aliyun-video'){
+      if(!spec.ratios.includes(current.ratio))current.ratio=spec.ratios[0]||'adaptive';
+      if(!spec.aliyun_all_in_one)current.last_frame='';
+      if(!spec.video_ref_limit)current.video_urls='';
+      if(!spec.audio_ref_limit)current.audio_urls='';
+      current.aliyun_task_type ||= 'edit';
+      if(!spec.aliyun_all_in_one&&current.duration===-1&&card.mode!=='edit')current.duration=spec.default_duration;
+    }
     return card.drafts[card.mode] = current;
   }
   function transform() {
@@ -264,7 +272,7 @@
   function referenceLimit(card){return state.models.find(m=>m.id===card.model)?.ref_limit || (card.mode==='reference'?8:card.type==='video'?2:1);}
   const cloudReferenceFields={image_urls:'image',video_urls:'video',audio_urls:'audio'};
   function referenceTypeLimit(model,kind){
-    return model[`${kind}_ref_limit`] ?? (kind==='image'?model.ref_limit:model.native_api==='kling'?0:3);
+    return model[`${kind}_ref_limit`] ?? (kind==='image'?model.ref_limit:['kling','aliyun-video'].includes(model.native_api)?0:3);
   }
   function referenceUrls(d,key){return String(d[key]||'').split(/\s+/).filter(Boolean);}
   function cloudReferenceCountError(model,mode,d,key,added){
@@ -278,8 +286,8 @@
     return '';
   }
   function referenceLabel(card,i){if((card.model||'').startsWith('qwen-image-2.1'))return 'Image '+(i+1);if(card.mode==='reference'){const d=draft(card),kind=refKind(d,d.refs[i]);return `${{image:'Picture',video:'Video',audio:'Audio'}[kind]} ${d.refs.slice(0,i+1).filter(r=>refKind(d,r)===kind).length}`;}return card.type==='video'?(i?'尾帧':'首帧'):String(i+1);}
-  function usesCloudFrames(model){return model.api_version==='v2'||model.video_api==='wan'||model.native_api==='kling';}
-  function acceptsReference(card,mime){const spec=availableCardModel(card);if(!spec)return false;if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
+  function usesCloudFrames(model){return model.api_version==='v2'||model.video_api==='wan'||['kling','aliyun-video'].includes(model.native_api);}
+  function acceptsReference(card,mime){const spec=availableCardModel(card);if(!spec)return false;if(spec.native_api==='aliyun-video')return referenceTypeLimit(spec,mime?.split('/')[0])>0;if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
   function refKind(d,id){return d.ref_info?.[id]?.mime?.split('/')[0] || 'image';}
   function rememberRef(d,asset){(d.ref_info ||= {})[asset.id]={mime:asset.mime,name:asset.name};}
   function checkRefCount(card,d,mime){const kind=mime.split('/')[0];if(!acceptsReference(card,mime))throw Error('当前模型不支持此参考类型');if(d.refs.length>=referenceLimit(card))throw Error(`最多 ${referenceLimit(card)} 项参考素材`);if(kind!=='image'&&d.refs.filter(r=>refKind(d,r)===kind).length>=3)throw Error('视频和音频各最多 3 项');}
@@ -315,7 +323,8 @@
     return referenceUrls(d,key).map((url,index)=>{
       const number=key==='last_frame'?2:index+1;
       const klingId={first_frame:'first_frame_1',last_frame:'last_frame_1',image_urls:'image_'+number,video_urls:'video_'+number};
-      const token=d.model?.startsWith('si:kling-')?'@'+klingId[key]:d.model?.startsWith('si:wan3.0-video')?({Image:'图',Video:'视频',Audio:'音频'}[kind])+number:'@'+kind+number;
+      const model=state.models.find(m=>m.id===d.model);
+      const token=model?.native_api==='aliyun-video'?aliyunReferenceToken(model,kind,number,key):d.model?.startsWith('si:kling-')?'@'+klingId[key]:d.model?.startsWith('si:wan3.0-video')?({Image:'图',Video:'视频',Audio:'音频'}[kind])+number:'@'+kind+number;
       const privateObject=url.match(/^\/(?:hotpoor\/director\/)?api\/storage\/uploads\/([0-9a-f]{32})\/read$/);
       const previewURL=privateObject?'/api/storage/uploads/'+privateObject[1]+'/read':url;
       const safe=/^https?:\/\//i.test(url)||!!privateObject;
@@ -323,6 +332,10 @@
       if(kind==='Image'&&safe)preview=`<img src="${esc(previewURL)}" alt="${token} 参考图片" loading="lazy" draggable="false">`;
       return `<button type="button" class="reference-mention quiet" data-ref-mention="${token}" title="插入 ${token} · ${esc(url)}">${preview}<strong>${token}</strong></button>`;
     }).join('');
+  }
+  function aliyunReferenceToken(model,kind,number,field){
+    if(field==='first_frame'||field==='last_frame')return field==='first_frame'?'首帧':'尾帧';
+    return model.aliyun_all_in_one?kind+' '+number:'['+kind+' '+number+']';
   }
   function refreshReferenceMentions(card,el,key){
     const list=el.querySelector(`[data-reference-field="${key}"]`);
@@ -399,13 +412,14 @@
     if(model?.provider==='service-inference'){
       const kind=material.mime.split('/')[0];
       const previousMode=card.mode;
-      const keepEdit=card.mode==='edit'&&(model.native_api==='kling'||model.video_api==='wan'&&kind==='video');
-      const keepFrame=model.native_api==='kling'&&card.mode==='image'&&kind==='image';
-      card.mode=keepEdit||keepFrame?card.mode:model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';
+      const aliyun=model.native_api==='aliyun-video';
+      const keepEdit=card.mode==='edit'&&(model.native_api==='kling'||model.video_api==='wan'&&kind==='video'||aliyun&&!model.aliyun_all_in_one||aliyun&&kind==='video');
+      const keepFrame=(model.native_api==='kling'||aliyun)&&card.mode==='image'&&kind==='image';
+      card.mode=keepEdit||keepFrame?card.mode:aliyun&&model.modes.includes('edit')&&!model.modes.includes('reference')?'edit':model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';
       const field=kind==='video'?'video_urls':kind==='audio'?'audio_urls':usesCloudFrames(model)&&model.type==='video'&&card.mode==='image'?'first_frame':'image_urls';
       if(material.storage==='cloud'){
         const d=draft(card);
-        const single=field==='first_frame'||keepEdit&&field==='video_urls';
+        const single=field==='first_frame'||card.mode==='edit'&&field==='video_urls';
         const urls=referenceUrls(d,field);
         const error=single||urls.includes(material.url)?'':cloudReferenceCountError(model,card.mode,d,field,1);
         if(error){card.mode=previousMode;tell(error);return;}
@@ -550,31 +564,37 @@
   }
   function parameterSummary(body){const p=body.params;if(body.provider==='service-inference')return body.type==='image'?`分辨率 ${p.size}`:`${p.resolution} · ${p.ratio} · ${p.duration===-1?'自动时长':p.duration+' 秒'}`;return `${p.width} × ${p.height} · ${p.steps} 步${body.model==='minimax-h3-ref2va'?(p.turbo_mode?' · Turbo':' · 标准'):body.model==='minimax-h3-fast'?' · FastH3':body.model==='minimax-h3'?(p.h3_sampling==='standard'?' · 标准':' · Turbo'):''}${p.h3_two_stage?' · 潜空间双采 '+(p.h3_first_scale||.5)*100+'% / 精修 '+(p.h3_refine_steps||3)+' 步':''}${p.h3_sol?' · Sol-Attn':''}${p.h3_sage?' · Sage':''}${p.h3_upscale>1?' · RTX '+p.h3_upscale+'× → '+p.width*p.h3_upscale+' × '+p.height*p.h3_upscale:''} · seed ${p.seed}`;}
   function cloudFields(card,model,d){
-    const select=(key,label,values)=>`<label>${label}<select data-field="${key}">${values.map(v=>`<option value="${v}" ${d[key]===v?'selected':''}>${key==='resolution'&&v==='4k'?'4K':v}</option>`).join('')}</select></label>`;
+    const select=(key,label,values,labels={})=>`<label>${label}<select data-field="${key}">${values.map(v=>`<option value="${v}" ${d[key]===v?'selected':''}>${labels[v]??(key==='resolution'&&v==='4k'?'4K':v)}</option>`).join('')}</select></label>`;
     const wan=model.video_api==='wan',wanEdit=wan&&card.mode==='edit',kling=model.native_api==='kling';
     const klingEdit=kling&&card.mode==='edit';
+    const aliyun=model.native_api==='aliyun-video',aliyunEdit=aliyun&&card.mode==='edit';
+    const happywan=model.aliyun_all_in_one;
     const refs=(key,label,rows=2)=>{
-      const accept=key==='video_urls'?((wan||kling||model.remote_model==='minimax-h3')?'video/mp4,video/quicktime':'video/mp4,video/webm'):key==='audio_urls'?((wan||model.remote_model==='minimax-h3')?'.mp3,.wav':'audio/*'):'image/png,image/jpeg,image/webp';
+      const accept=key==='video_urls'?((aliyun||wan||kling||model.remote_model==='minimax-h3')?'video/mp4,video/quicktime':'video/mp4,video/webm'):key==='audio_urls'?((aliyun||wan||model.remote_model==='minimax-h3')?'.mp3,.wav':'audio/*'):'image/png,image/jpeg,image/webp';
       return `<div class="cloud-ref-zone" data-cloud-field="${key}"><label>${label}<textarea data-field="${key}" rows="${rows}" placeholder="https://…">${esc(d[key]||'')}</textarea></label><button type="button" class="quiet" data-cloud-upload="${key}" data-cloud-accept="${accept}" ${rows>1?'data-cloud-multiple':''}>＋ 选择文件直传 · 拖入 / 粘贴</button>${cloudRetries.get(card.id+':'+key)?.model===card.model&&cloudRetries.get(card.id+':'+key)?.mode===card.mode?`<button class="quiet" data-cloud-retry="${key}">重试上次直传 / 确认</button>`:''}</div>`;
     };
     let html=`${model.available===false?'<p class="mode-note">当前 Key 的模型列表不包含此模型，请在设置中切换 Key 或重新选择模型。</p>':''}<p class="mode-note">${esc(model.note)}</p><label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>`;
     if(card.mode!=='text'){
       const frames=model.type==='video'&&usesCloudFrames(model)&&card.mode==='image';
-      const referenceKeys=wanEdit?['video_urls']:frames?['first_frame',...(!kling||model.kling_last_frame?['last_frame']:[])]:['image_urls'];
-      if((model.type==='video'&&card.mode==='reference')||klingEdit){
-        referenceKeys.push('video_urls');
-        if(!kling)referenceKeys.push('audio_urls');
-      }
+      const tail=aliyun?happywan:!kling||model.kling_last_frame;
+      const videoReference=model.type==='video'&&card.mode==='reference';
+      const referenceKeys=wanEdit||aliyunEdit&&happywan?['video_urls']:frames?['first_frame',...(tail?['last_frame']:[])]:['image_urls'];
+      if(klingEdit||aliyunEdit&&!happywan||videoReference&&referenceTypeLimit(model,'video'))referenceKeys.push('video_urls');
+      if(videoReference&&referenceTypeLimit(model,'audio'))referenceKeys.push('audio_urls');
       html+='<p class="reference-mention-help">选中提示词文字后点击素材替换为编号；也可在光标处插入。</p><div class="reference-mentions">'+referenceKeys.map(key=>`<div data-reference-field="${key}">${cloudReferenceMentions(d,key)}</div>`).join('')+'</div>';
       html+='<p class="mode-note">填写公网直链（每行一项），或选择文件直传到已配置的云存储。</p>';
       if(wanEdit)html+=refs('video_urls','原视频 URL',1)+'<p class="mode-note">在提示词里写明编辑或延长意图，提交时使用自适应画幅。</p>';
-      else if(frames)html+=refs('first_frame','首帧图片 URL',1)+(referenceKeys.includes('last_frame')?refs('last_frame','尾帧图片 URL（可选）',1):'');
-      else html+=refs('image_urls',`参考图片 URL · 最多 ${referenceTypeLimit(model,'image')} 张（依填写顺序编号）`);
-      if(klingEdit)html+=refs('video_urls','待编辑视频 URL',1);
-      if(model.type==='video'&&card.mode==='reference'){
-        html+=refs('video_urls',`参考视频 URL · 最多 ${referenceTypeLimit(model,'video')} 段`);
-        if(!kling)html+=refs('audio_urls',`参考音频 URL · 最多 ${referenceTypeLimit(model,'audio')} 段`);
-        html+=`<p class="mode-note">混合参考最多 ${model.ref_limit} 项</p>`;
+      else if(frames){
+        if(happywan)html+='<p class="mode-note">请提供首帧、尾帧或两张图片。画幅随素材调整。</p>';
+        html+=refs('first_frame','首帧图片 URL',1)+(tail?refs('last_frame',happywan?'尾帧图片 URL':'尾帧图片 URL（可选）',1):'');
+      }else{
+        if(aliyunEdit||klingEdit)html+=refs('video_urls','待编辑视频 URL',1);
+        if(referenceKeys.includes('image_urls'))html+=refs('image_urls',`参考图片 URL · 最多 ${referenceTypeLimit(model,'image')} 张（依填写顺序编号）`);
+        if(videoReference){
+          if(referenceKeys.includes('video_urls'))html+=refs('video_urls',`参考视频 URL · 最多 ${referenceTypeLimit(model,'video')} 段`);
+          if(referenceKeys.includes('audio_urls'))html+=refs('audio_urls',`参考音频 URL · 最多 ${referenceTypeLimit(model,'audio')} 段`);
+          if(referenceKeys.length>1)html+=`<p class="mode-note">混合参考最多 ${model.ref_limit} 项</p>`;
+        }
       }
     }
     if(model.type==='image'&&card.mode==='edit'&&model.image_api!=='openai')html+='<p class="mode-note">上传已圈选、涂鸦标记的图片，在提示词中说明编辑位置；也可填写 &lt;point&gt; 或 &lt;bbox&gt; 坐标标签。此处使用已有标记图，尚无内置画笔。</p>';
@@ -605,6 +625,15 @@
       }
       if(model.kling_audio==='optional')html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
       if(model.kling_hdr)html+=`<label class="cloud-checkbox"><input data-field="kling_hdr" type="checkbox" ${d.kling_hdr?'checked':''} ${d.resolution==='720p'?'disabled':''}>HDR（1080p / 4K）</label>`;
+    }
+    else if(aliyun){
+      html+=select('resolution','视频分辨率',model.resolutions);
+      if(happywan&&aliyunEdit)html+=select('aliyun_task_type','操作',['edit','extend'],{edit:'编辑',extend:'延长'});
+      if(!aliyunEdit&&card.mode!=='image')html+=select('ratio','画面比例',model.ratios);
+      if(!aliyunEdit||happywan&&d.aliyun_task_type==='extend'){
+        html+=`<label>时长 / 秒${happywan?'（-1 为智能时长）':''}<input data-field="duration" type="number" min="${happywan?-1:model.min_duration}" max="${model.max_duration}" step="1" value="${d.duration}"></label>`;
+      }
+      if(happywan)html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
     }
     else{
       const seedanceEdit=card.mode==='reference'&&model.remote_model.includes('-seedance-2-5-');
@@ -1005,13 +1034,13 @@
         else d.steps=d.standard_steps||20;
       }
       if(key==='h3_two_stage' && event.target.checked && d.turbo_mode){d.turbo_mode=false;d.steps=d.standard_steps||20;}
-      d[key]=event.target.type==='checkbox'?event.target.checked:['h3_sampling','model','prompt','negative_prompt','size','resolution','ratio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','quality','background'].includes(key)?event.target.value:Number(event.target.value);
+      d[key]=event.target.type==='checkbox'?event.target.checked:['h3_sampling','model','prompt','negative_prompt','size','resolution','ratio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','quality','background','aliyun_task_type'].includes(key)?event.target.value:Number(event.target.value);
       changed();updateGenerationSummary(card);updateH3Output(card,el);if(['image_urls','video_urls','audio_urls','first_frame','last_frame'].includes(key))refreshReferenceMentions(card,el,key);if(['width','height'].includes(key))updateSizeFeedback(card);
     }
   });
   $('#canvas-world').addEventListener('change',async event=>{
     const el=event.target.closest('[data-card]');if(!el)return;const card=cardById(el.dataset.card);
-    if((state.models.find(model=>model.id===card.model)?.kling_hdr&&event.target.dataset.field==='resolution')||['turbo_mode','h3_sampling','h3_upscale','h3_two_stage','h3_first_scale'].includes(event.target.dataset.field)){const field=event.target.dataset.field;const top=el.querySelector('.card-content').scrollTop;renderCard(card);el.querySelector('.card-content').scrollTop=top;el.querySelector('[data-field='+field+']').focus({preventScroll:true});return;}
+    if((state.models.find(model=>model.id===card.model)?.kling_hdr&&event.target.dataset.field==='resolution')||['turbo_mode','h3_sampling','h3_upscale','h3_two_stage','h3_first_scale','aliyun_task_type'].includes(event.target.dataset.field)){const field=event.target.dataset.field;const top=el.querySelector('.card-content').scrollTop;renderCard(card);el.querySelector('.card-content').scrollTop=top;el.querySelector('[data-field='+field+']').focus({preventScroll:true});return;}
     if(event.target.hasAttribute('data-credential')){
       card.credential_id=event.target.value;changed();renderCard(card);return;
     }
@@ -1323,7 +1352,7 @@
   async function addCloudReferences(card,key,files){
     if(importing||!files.length)return;
     const d=draft(card),project=state.project,mode=card.mode,model=card.model,spec=state.models.find(m=>m.id===model);
-    const single=['first_frame','last_frame'].includes(key)||((spec.video_api==='wan'||spec.native_api==='kling')&&mode==='edit'&&key==='video_urls');
+    const single=['first_frame','last_frame'].includes(key)||((spec.video_api==='wan'||['kling','aliyun-video'].includes(spec.native_api))&&mode==='edit'&&key==='video_urls');
     const kind=(cloudReferenceFields[key]||'image')+'/';
     if(files.some(f=>!f.type.startsWith(kind))){tell('请选择对应类型的素材');return;}
     const countError=single?(files.length>1?'此字段最多 1 项素材':''):cloudReferenceCountError(spec,mode,d,key,files.length);
@@ -1758,7 +1787,7 @@
     if(!material?.url){chatStatus.textContent='找不到这项画布素材';return;}
     if(chatReferences.some(ref=>ref.key===key||ref.url===material.url)){chatStatus.textContent='这项素材已在本轮引用中';return;}
     const model=chatModelOptions.get(chatModel.value)?.model;
-    const videoReference=model?.type==='video'&&model.modes.includes('reference');
+    const videoReference=model?.type==='video'&&(model.modes.includes('reference')||model.native_api==='aliyun-video');
     const limit=videoReference?model.ref_limit:16;
     if(chatReferences.length>=limit){chatStatus.textContent=`一轮最多添加 ${limit} 项素材`;return;}
     if(videoReference){
@@ -1777,8 +1806,10 @@
     const cloud=model.provider==='service-inference';
     const kinds=refs.map(ref=>ref.mime.split('/')[0]);
     const kling=model.native_api==='kling';
-    const mode=!refs.length?'text':model.type==='image'&&cloud&&refs.length===1&&model.modes.includes('image')?'image':model.modes.includes('reference')?'reference':'image';
+    const aliyun=model.native_api==='aliyun-video';
+    const mode=!refs.length?'text':aliyun&&model.modes.length===1?model.modes[0]:model.type==='image'&&cloud&&refs.length===1&&model.modes.includes('image')?'image':model.modes.includes('reference')?'reference':'image';
     if(!model.modes.includes(mode))throw Error(refs.length?'所选模型不支持参考素材':'所选模型需要添加参考素材');
+    if(aliyun&&mode==='edit'&&kinds.filter(kind=>kind==='video').length!==1)throw Error('视频编辑需要恰好一段原视频');
     const config={...card,model:model.id,model_source:sourceForModel(model),mode,drafts:{}};
     const params=draft(config);
     const installation=modelAvailability?.selected(model,mode,params);
@@ -1790,11 +1821,14 @@
     if(model.remote_model==='minimax-h3'&&kinds.every(kind=>kind==='audio')&&kinds.length)throw Error('H3 音频参考须搭配图片或视频');
     const counts={image:0,video:0,audio:0};
     const tokens=new Map();
+    const cloudFields={image:'image_urls',video:'video_urls',audio:'audio_urls'};
+    const referenceField=(kind,index)=>(kling||aliyun)&&model.type==='video'&&mode==='image'?(index?'last_frame':'first_frame'):cloudFields[kind];
     for(const [index,ref] of refs.entries()){
       const kind=kinds[index], number=++counts[kind];
       const maximum=kling&&model.type==='video'&&mode==='image'&&kind==='image'?(model.kling_last_frame?2:1):referenceTypeLimit(model,kind)??limit;
       if(number>maximum)throw Error(`${chatMediaKinds[kind]}参考最多 ${maximum} 项`);
       const token=kling?'@'+(model.type==='video'&&mode==='image'?(index?'last_frame_1':'first_frame_1'):kind+'_'+number):model.id==='minimax-h3-ref2va'||model.remote_model==='minimax-h3'?'<'+{image:'Picture',video:'Video',audio:'Audio'}[kind]+' '+number+'>':
+        aliyun?aliyunReferenceToken(model,{image:'Image',video:'Video',audio:'Audio'}[kind],number,referenceField(kind,index)):
         cloud&&model.type==='image'?'图'+number:
         cloud?'@'+{image:'Image',video:'Video',audio:'Audio'}[kind]+number:
         model.id.startsWith('qwen-image-2.1')?'<image'+number+'>':
@@ -1810,8 +1844,6 @@
       if(resolved.length>12000)throw Error('替换引用后的提示词最多 12000 字符');
       return {request_id,prompt:resolved};
     });
-    const cloudFields={image:'image_urls',video:'video_urls',audio:'audio_urls'};
-    const referenceField=(kind,index)=>kling&&model.type==='video'&&mode==='image'?(index?'last_frame':'first_frame'):cloudFields[kind];
     for(const [index,ref] of refs.entries()){
       if(cloud&&ref.cloud){
         const key=referenceField(kinds[index],index);

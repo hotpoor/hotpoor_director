@@ -33,6 +33,63 @@ app.whenReady().then(async()=>{
     await wait("document.querySelector('#login-panel h2').textContent==='创建第一个账号'");
     await js(`window.smokeApi=async(path,body)=>{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;};void 0;`);
     await js(`(async()=>{await smokeApi('/api/setup',{login:'cloud-ui',password:'cloud-ui-password-123'});await smokeApi('/api/login',{login:'cloud-ui',password:'cloud-ui-password-123'});await window.directorStudio.enter(await smokeApi('/api/me'));})()`);
+    if(process.argv.includes('--aliyun-video')){
+      const settings=await js("smokeApi('/api/settings/service-inference',{name:'Aliyun Video',api_key:'second-ui-key-not-real'})");
+      await js('directorStudio.refreshModels()');
+      await js("document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='阿里云视频验证';document.querySelector('#project-form').requestSubmit()");
+      await wait("!document.querySelector('#editor').hidden");
+      await js("document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
+      await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
+      const cardId=await js("document.querySelector('[data-card]').dataset.card");
+      await js(`document.querySelector('[data-card="${cardId}"] [data-field=model]').focus();directorEditing.claim('card:${cardId}');`);
+      await wait(`directorEditing.held().includes('card:${cardId}') && directorEditing.locks()['card:${cardId}']?.client===directorEditing.client`);
+      await js(`(()=>{
+        const card=document.querySelector('[data-card="${cardId}"]');
+        const find=selector=>card.querySelector(selector);
+        const change=(field,value)=>{
+          const input=find(field);
+          input.value=value;
+          if(input.value!==value)throw Error('Missing '+field+' '+value);
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          input.dispatchEvent(new Event('change',{bubbles:true}));
+        };
+        change('[data-model-source]','cloud');
+        change('[data-credential]','${settings.active_key_id}');
+        change('[data-field=model]','si:happyhorse-1.0-r2v');
+        if(find('[data-field=video_urls]')||find('[data-field=audio_urls]')||find('[data-field=resolution] option[value="480p"]'))
+          throw Error('HappyHorse 1.0 R2V shows unsupported controls');
+        change('[data-field=image_urls]','https://cdn.example/figure.png');
+        if(!find('[data-ref-mention="[Image 1]"]'))throw Error('Wrong HappyHorse image mention');
+        change('[data-field=model]','si:happyhorse-1.1-i2v');
+        if(!find('[data-field=first_frame]')||find('[data-field=last_frame]')||find('[data-field=ratio]'))
+          throw Error('Wrong HappyHorse first-frame controls');
+        change('[data-field=model]','si:happywan-prime');
+        find('[data-mode=image]').click();
+        if(!find('[data-field=last_frame]'))throw Error('HappyWan tail frame is missing');
+        find('[data-mode=edit]').click();
+        if(find('[data-field=duration]'))throw Error('HappyWan edit prompts for fixed duration');
+        change('[data-field=aliyun_task_type]','extend');
+        if(find('[data-field=duration]').max!=='45')throw Error('HappyWan extension duration controls are missing');
+        change('[data-field=duration]','12');
+        change('[data-field=prompt]','向后延长原镜头');
+        change('[data-field=video_urls]','https://cdn.example/source.mp4');
+        find('.generate').click();
+      })()`);
+      const project=await js("directorStudio.currentProject().block_id");
+      try{
+        await wait(`smokeApi('/api/projects/${project}/history').then(result=>result.history.some(h=>h.body.model==='si:happywan-prime'&&['completed','failed'].includes(h.body.status)))`);
+      }catch(error){
+        const feedback=await js(`document.querySelector('[data-card="${cardId}"] .card-feedback')?.textContent`);
+        throw Error(error.message+' · '+feedback);
+      }
+      const history=await js(`smokeApi('/api/projects/${project}/history')`);
+      const job=history.history.find(h=>h.body.model==='si:happywan-prime');
+      if(job?.body.status!=='completed'||job.body.params.aliyun_task_type!=='extend'||job.body.usage.output_video_duration!==12)
+        throw Error('Aliyun job or settings were not saved · '+(job?.body.error||job?.body.status));
+      console.log('Aliyun video UI verified: model modes, controls, reference tokens, request and archive.');
+      win.destroy();
+      return;
+    }
     if(process.argv.includes('--kling')){
       const settings=await js("smokeApi('/api/settings/service-inference',{name:'Kling 国内站',api_key:'second-ui-key-not-real'})");
       const klingKey=settings.active_key_id;
