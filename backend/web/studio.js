@@ -567,6 +567,7 @@
   }
   function parameterSummary(body){const p=body.params;if(body.provider==='service-inference')return body.type==='image'?`分辨率 ${p.size}`:`${p.draft ? '样片 · ' : body.draft_job_id ? '样片转成片 · ' : ''}${p.resolution} · ${p.ratio} · ${p.duration===-1?'自动时长':p.duration+' 秒'}`;return `${p.width} × ${p.height} · ${p.steps} 步${body.model==='minimax-h3-ref2va'?(p.turbo_mode?' · Turbo':' · 标准'):body.model==='minimax-h3-fast'?' · FastH3':body.model==='minimax-h3'?(p.h3_sampling==='standard'?' · 标准':' · Turbo'):''}${p.h3_two_stage?' · 潜空间双采 '+(p.h3_first_scale||.5)*100+'% / 精修 '+(p.h3_refine_steps||3)+' 步':''}${p.h3_sol?' · Sol-Attn':''}${p.h3_sage?' · Sage':''}${p.h3_upscale>1?' · RTX '+p.h3_upscale+'× → '+p.width*p.h3_upscale+' × '+p.height*p.h3_upscale:''} · seed ${p.seed}`;}
   function cloudFields(card,model,d){
+    const videoOption = (key, label) => `<label class="video-generation-option"><input data-field="${key}" type="checkbox" ${d[key]?'checked':''}>${label}</label>`;
     const select=(key,label,values,labels={})=>`<label>${label}<select data-field="${key}">${values.map(v=>`<option value="${v}" ${d[key]===v?'selected':''}>${labels[v]??(key==='resolution'&&v==='4k'?'4K':v)}</option>`).join('')}</select></label>`;
     const wan=model.video_api==='wan',wanEdit=wan&&card.mode==='edit',kling=model.native_api==='kling';
     const klingEdit=kling&&card.mode==='edit';
@@ -631,7 +632,7 @@
         const durations=model.duration_options.length?model.duration_options:(model.kling_version==='o1'&&card.mode!=='reference'?[5,10]:[]);
         html+=durations.length?select('duration','时长 / 秒',durations):`<label>时长 / 秒<input data-field="duration" type="number" min="${model.min_duration}" max="${model.max_duration}" step="1" value="${d.duration}"></label>`;
       }
-      if(model.kling_audio==='optional')html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
+      if(model.kling_audio==='optional')html+=videoOption('generate_audio', '生成音频');
       if(model.kling_hdr)html+=`<label class="cloud-checkbox"><input data-field="kling_hdr" type="checkbox" ${d.kling_hdr?'checked':''} ${d.resolution==='720p'?'disabled':''}>HDR（1080p / 4K）</label>`;
     }
     else if(aliyun){
@@ -641,21 +642,20 @@
       if(!aliyunEdit||happywan&&d.aliyun_task_type==='extend'){
         html+=`<label>时长 / 秒${happywan?'（-1 为智能时长）':''}<input data-field="duration" type="number" min="${happywan?-1:model.min_duration}" max="${model.max_duration}" step="1" value="${d.duration}"></label>`;
       }
-      if(happywan)html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
+      if(happywan)html+=videoOption('generate_audio', '生成音频');
     }
     else{
       const seedanceEdit=card.mode==='reference'&&model.remote_model.includes('-seedance-2-5-');
       if(seedanceEdit)html+='<p class="video-edit-note">编辑原视频时，添加一段 4–30 秒的视频，并选择 adaptive，提交时会沿用原画幅和时长。</p>';
-      const audioInput = `<input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>`;
       if (model.draft_final_resolutions?.length) {
         html+=`<div class="video-generation-options" role="group" aria-label="生成选项">
-          <label><input data-field="draft" type="checkbox" ${d.draft?'checked':''}>样片模式 · 480p</label>
-          <label>${audioInput}生成音频</label>
+          ${videoOption('draft', '样片模式 · 480p')}
+          ${videoOption('generate_audio', '生成音频')}
         </div>`;
       }
       html+=(d.draft ? '<label>视频分辨率<select data-field="resolution" disabled><option value="480p">480p</option></select></label>' : select('resolution','视频分辨率',model.resolutions))+(wanEdit?'':select('ratio','画面比例',['16:9','4:3','1:1','3:4','9:16','21:9',...((model.api_version==='v1'&&card.mode==='image')||wan||seedanceEdit?['adaptive']:[])]))+`<label>时长 / 秒${wan?'（-1 为智能时长）':''}<input data-field="duration" type="number" min="${wan?-1:(model.min_duration||4)}" max="${model.max_duration||15}" step="1" value="${d.duration}"></label>`;
       if (!model.draft_final_resolutions?.length && (model.api_version==='v2'||wan)) {
-        html+=`<label class="cloud-checkbox">${audioInput}生成音频</label>`;
+        html+=videoOption('generate_audio', '生成音频');
       }
     }
     const delivery=kling?'已受理的任务可在重启后继续查询。结果按提交时选定的位置归档。费用在 TokenMart 账单查看。':'图片请求完成前请保持应用开启。提交后由云端计费并处理。结果按提交时选择保存到本机或云存储；在线版保存到云存储。视频可在重启后继续查询。云端接口暂不支持取消任务。';

@@ -53,20 +53,29 @@ app.whenReady().then(async()=>{
           field.dispatchEvent(new Event('change',{bubbles:true}));
         };
         setVideoField('[data-model-source]','cloud');
-        setVideoField('[data-field=model]','si:dreamina-seedance-2-5-flash-261115-max');
-        if(videoField('[data-field=draft]'))throw Error('Flash offers Draft mode');
+        const framed = label => label?.matches('.video-generation-option') && getComputedStyle(label).borderTopWidth === '1px';
+        for(const model of ['si:kling-3.0','si:happywan','si:dreamina-seedance-2-5-flash-261115-max']){
+          setVideoField('[data-field=model]',model);
+          const audioLabel=videoField('[data-field=generate_audio]')?.closest('label');
+          if(!framed(audioLabel)||videoField('[data-field=draft]'))throw Error('Missing independent audio box for '+model);
+        }
         setVideoField('[data-field=model]','si:dreamina-seedance-2-5-260628-max');
         videoField('[data-mode=reference]').click();
         const options=videoField('.video-generation-options');
-        const draft=videoField('[data-field=draft]'), audio=videoField('[data-field=generate_audio]');
-        if(!options.contains(draft)||!options.contains(audio)||getComputedStyle(options).borderTopWidth==='0px')
-          throw Error('Draft and audio are not in a shared bordered group');
-        if(draft.closest('label').offsetTop!==audio.closest('label').offsetTop)throw Error('Wide options should share a row');
+        const draft=videoField('[data-field=draft]').closest('label');
+        const audio=videoField('[data-field=generate_audio]').closest('label');
+        if(!options.contains(draft)||!options.contains(audio)||!framed(draft)||!framed(audio)||
+            getComputedStyle(options).borderTopWidth!=='0px')
+          throw Error('Draft and audio should have separate borders');
+        if(draft.offsetTop!==audio.offsetTop||draft.getBoundingClientRect().right>=audio.getBoundingClientRect().left)
+          throw Error('Wide options should share a row with a gap');
         options.style.maxWidth='240px';
-        if(draft.closest('label').offsetTop>=audio.closest('label').offsetTop)throw Error('Narrow options should stack');
+        if(draft.offsetTop>=audio.offsetTop)throw Error('Narrow options should stack');
         options.style.maxWidth='';
         videoField('[data-mode=text]').click();
         setVideoField('[data-field=resolution]','720p');
+        const audioToggle=videoField('[data-field=generate_audio]');
+        if(!audioToggle.checked)audioToggle.closest('label').click();
         videoField('[data-field=generate_audio]').closest('label').click();
         if(videoField('[data-field=generate_audio]').checked||videoField('[data-field=draft]').checked)
           throw Error('Clicking the audio option changed the draft option');
