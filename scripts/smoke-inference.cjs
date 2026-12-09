@@ -56,9 +56,23 @@ app.whenReady().then(async()=>{
         setVideoField('[data-field=model]','si:dreamina-seedance-2-5-flash-261115-max');
         if(videoField('[data-field=draft]'))throw Error('Flash offers Draft mode');
         setVideoField('[data-field=model]','si:dreamina-seedance-2-5-260628-max');
+        videoField('[data-mode=reference]').click();
+        const options=videoField('.video-generation-options');
+        const draft=videoField('[data-field=draft]'), audio=videoField('[data-field=generate_audio]');
+        if(!options.contains(draft)||!options.contains(audio)||getComputedStyle(options).borderTopWidth==='0px')
+          throw Error('Draft and audio are not in a shared bordered group');
+        if(draft.closest('label').offsetTop!==audio.closest('label').offsetTop)throw Error('Wide options should share a row');
+        options.style.maxWidth='240px';
+        if(draft.closest('label').offsetTop>=audio.closest('label').offsetTop)throw Error('Narrow options should stack');
+        options.style.maxWidth='';
+        videoField('[data-mode=text]').click();
         setVideoField('[data-field=resolution]','720p');
+        videoField('[data-field=generate_audio]').closest('label').click();
+        if(videoField('[data-field=generate_audio]').checked||videoField('[data-field=draft]').checked)
+          throw Error('Clicking the audio option changed the draft option');
         videoField('[data-field=draft]').click();
         if(!videoField('[data-field=resolution]').disabled||videoField('[data-field=resolution]').value!=='480p')throw Error('Draft resolution is not locked');
+        if(videoField('[data-field=generate_audio]').checked)throw Error('Toggling Draft changed the audio choice');
         videoField('[data-field=draft]').click();
         if(videoField('[data-field=resolution]').disabled||videoField('[data-field=resolution]').value!=='720p')throw Error('Turning Draft off did not restore the resolution');
         videoField('[data-field=draft]').click();

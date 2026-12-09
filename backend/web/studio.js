@@ -645,12 +645,18 @@
     }
     else{
       const seedanceEdit=card.mode==='reference'&&model.remote_model.includes('-seedance-2-5-');
-      if(seedanceEdit)html+='<p>编辑原视频时，添加一段 4–30 秒的视频，并选择 adaptive，提交时会沿用原画幅和时长。</p>';
+      if(seedanceEdit)html+='<p class="video-edit-note">编辑原视频时，添加一段 4–30 秒的视频，并选择 adaptive，提交时会沿用原画幅和时长。</p>';
+      const audioInput = `<input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>`;
       if (model.draft_final_resolutions?.length) {
-        html+=`<label class="cloud-checkbox"><input data-field="draft" type="checkbox" ${d.draft?'checked':''}>样片模式 · 480p</label>`;
+        html+=`<div class="video-generation-options" role="group" aria-label="生成选项">
+          <label><input data-field="draft" type="checkbox" ${d.draft?'checked':''}>样片模式 · 480p</label>
+          <label>${audioInput}生成音频</label>
+        </div>`;
       }
       html+=(d.draft ? '<label>视频分辨率<select data-field="resolution" disabled><option value="480p">480p</option></select></label>' : select('resolution','视频分辨率',model.resolutions))+(wanEdit?'':select('ratio','画面比例',['16:9','4:3','1:1','3:4','9:16','21:9',...((model.api_version==='v1'&&card.mode==='image')||wan||seedanceEdit?['adaptive']:[])]))+`<label>时长 / 秒${wan?'（-1 为智能时长）':''}<input data-field="duration" type="number" min="${wan?-1:(model.min_duration||4)}" max="${model.max_duration||15}" step="1" value="${d.duration}"></label>`;
-      if(model.api_version==='v2'||wan)html+=`<label class="cloud-checkbox"><input data-field="generate_audio" type="checkbox" ${d.generate_audio?'checked':''}>生成音频</label>`;
+      if (!model.draft_final_resolutions?.length && (model.api_version==='v2'||wan)) {
+        html+=`<label class="cloud-checkbox">${audioInput}生成音频</label>`;
+      }
     }
     const delivery=kling?'已受理的任务可在重启后继续查询。结果按提交时选定的位置归档。费用在 TokenMart 账单查看。':'图片请求完成前请保持应用开启。提交后由云端计费并处理。结果按提交时选择保存到本机或云存储；在线版保存到云存储。视频可在重启后继续查询。云端接口暂不支持取消任务。';
     return html+'</div><p class="mode-note">'+delivery+'</p><button class="generate" '+(model.available===false?'disabled':'')+'>生成'+(card.type==='image'?'图片':d.draft?'样片':'视频')+' ↗</button><p class="card-feedback" role="status"></p>';
