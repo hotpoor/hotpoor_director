@@ -33,6 +33,58 @@ app.whenReady().then(async()=>{
     await wait("document.querySelector('#login-panel h2').textContent==='创建第一个账号'");
     await js(`window.smokeApi=async(path,body)=>{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;};void 0;`);
     await js(`(async()=>{await smokeApi('/api/setup',{login:'cloud-ui',password:'cloud-ui-password-123'});await smokeApi('/api/login',{login:'cloud-ui',password:'cloud-ui-password-123'});await window.directorStudio.enter(await smokeApi('/api/me'));})()`);
+    if(process.argv.includes('--seedance-draft')){
+      await js("smokeApi('/api/settings/service-inference',{name:'Seedance',api_key:'fake-ui-key-not-a-real-credential'})");
+      await js('directorStudio.refreshModels()');
+      await js("document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='Seedance 样片验证';document.querySelector('#project-form').requestSubmit()");
+      await wait("!document.querySelector('#editor').hidden");
+      await js("document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
+      await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
+      const cardId=await js("document.querySelector('[data-card]').dataset.card");
+      await js(`document.querySelector('[data-card="${cardId}"] [data-field=model]').focus();directorEditing.claim('card:${cardId}');`);
+      await wait(`directorEditing.held().includes('card:${cardId}') && directorEditing.locks()['card:${cardId}']?.client===directorEditing.client`);
+      await js(`
+        window.videoField=selector=>document.querySelector('[data-card="${cardId}"] '+selector);
+        window.setVideoField=(selector,value)=>{
+          const field=videoField(selector);
+          field.value=value;
+          if(field.value!==value)throw Error('Missing '+selector+' '+value);
+          field.dispatchEvent(new Event('input',{bubbles:true}));
+          field.dispatchEvent(new Event('change',{bubbles:true}));
+        };
+        setVideoField('[data-model-source]','cloud');
+        setVideoField('[data-field=model]','si:dreamina-seedance-2-5-flash-261115-max');
+        if(videoField('[data-field=draft]'))throw Error('Flash offers Draft mode');
+        setVideoField('[data-field=model]','si:dreamina-seedance-2-5-260628-max');
+        setVideoField('[data-field=resolution]','720p');
+        videoField('[data-field=draft]').click();
+        if(!videoField('[data-field=resolution]').disabled||videoField('[data-field=resolution]').value!=='480p')throw Error('Draft resolution is not locked');
+        videoField('[data-field=draft]').click();
+        if(videoField('[data-field=resolution]').disabled||videoField('[data-field=resolution]').value!=='720p')throw Error('Turning Draft off did not restore the resolution');
+        videoField('[data-field=draft]').click();
+        setVideoField('[data-field=prompt]','生成有效样片');
+        videoField('.generate').click();
+      `);
+      await wait("!!videoField('[data-finish-draft]:enabled')");
+      const draftId=await js("videoField('[data-finish-draft]').dataset.finishDraft");
+      await js("setVideoField('[data-draft-resolution]','4k');videoField('[data-finish-draft]').click()");
+      const projectId=await js('directorStudio.currentProject().block_id');
+      const history=`smokeApi('/api/projects/${projectId}/history').then(value=>value.history)`;
+      await wait(`${history}.then(rows=>rows.some(row=>row.body.draft_job_id==='${draftId}'&&row.body.status==='completed'&&row.body.params.resolution==='4k'))`);
+      await js("setVideoField('[data-field=prompt]','已过期的样片');videoField('.generate').click()");
+      await wait("!!videoField('[data-draft-expired] [data-finish-draft]:disabled')");
+      const expiredId=await js("videoField('[data-finish-draft]').dataset.finishDraft");
+      await js(`(async()=>{
+        const rejected=await smokeApi('/api/projects/${projectId}/generate',{
+          model:'si:dreamina-seedance-2-5-260628-max',card_id:'${cardId}',draft_job_id:'${expiredId}',
+          request_id:crypto.randomUUID().replaceAll('-',''),resolution:'1080p'
+        }).then(()=>'',error=>error.message);
+        if(!rejected.includes('样片已过期'))throw Error('Expired draft was not blocked by the API');
+      })()`);
+      console.log('Seedance Draft UI verified: model gating, 480p lock, 4K promotion, expiry and API rejection.');
+      win.destroy();
+      return;
+    }
     if(process.argv.includes('--grok-imagine')){
       const key=await js("smokeApi('/api/settings/service-inference',{name:'Grok',api_key:'fake-ui-key-not-a-real-credential'}).then(x=>x.active_key_id)");
       await js('directorStudio.refreshModels()');

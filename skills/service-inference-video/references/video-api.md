@@ -43,6 +43,12 @@ Content-Type: application/json
 
 Director 接入豆包和 Dreamina 的 2.0 Max、Fast Max、Mini Max、2.5 Max，以及 Dreamina 2.5 Flash。具体模型 ID 和分辨率见仓库注册表。2.0 支持 4–15 秒，2.5 支持 4–30 秒。2.5 Max 的多元素参考上限为 50 项（30 图、10 视频、10 音频），2.5 Flash 为 20 项（10 图、5 视频、5 音频）。2.0 系列的工作台上限为 12 项，视频和音频各最多 3 段。请求以服务端校验为准。 [火山方舟 Seedance 2.5 文档](https://docs.volcengine.com/docs/ark/seedance-2-5?lang=zh)
 
+### Seedance 2.5 Max 样片
+
+在视频卡片勾选「样片模式 · 480p」。网关的 `POST /v2/video/generate` 仍使用普通视频输入，并发送 `draft: true`、`resolution: "480p"`。样片完成后可选择 1080p 或 4K，再用同一模型和应用 AK 提交。转成片请求的 `content` 只传 `{"type":"draft_task","draft_task":{"id":"<样片 task.id>"}}`，提示词、素材、时长、画幅和音频由服务端继承。
+
+Dreamina 2.5 Max 的 TokenMart 实测确认 480p 样片可转为 4K。任务响应提供 `created_at`，实测没有单独的样片截止时间字段。`execution_expires_after` 表示待执行任务的超时上限。Director 根据官方规则从创建时间计算有效期并拦截到期任务。 [BytePlus 有效期](https://docs.byteplus.com/en/docs/modelark/video-generation-tutorial?redirect=1) · [任务字段](https://docs.byteplus.com/en/docs/modelark/list-video-generation-tasks-api)
+
 ## MiniMax H3
 
 提交 `POST /v1/video/generate`，查询 `GET /v1/video/tasks/<task.id>`。这个网关的接口不能直接替换成 MiniMax 官方原生接口。

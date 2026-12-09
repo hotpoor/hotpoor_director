@@ -65,6 +65,7 @@ for family in ('doubao', 'dreamina'):
             provider=PROVIDER, type='video', modes=['text','image','reference'], resolutions=resolutions,
             default_duration=5, min_duration=4, max_duration=max_duration, api_version='v2',
             note='service-inference · 首尾帧或多元素参考；用 @Image1 / @Video1 引用按顺序填写的公网素材。',
+            draft_final_resolutions=['1080p', '4k'] if suffix == '2-5-260628-max' else [],
             **reference_limits))
 MODELS.append(dict(id='si:minimax-h3', remote_model='minimax-h3', name='MiniMax H3 · 云端', provider=PROVIDER,
     type='video', modes=['text','image','reference'], resolutions=['768P','2K'], default_duration=5,

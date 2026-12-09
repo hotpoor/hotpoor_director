@@ -85,6 +85,8 @@ def validate_project(data):
             validate_h3_draft(draft)
             if 'turbo_mode' in draft and not isinstance(draft['turbo_mode'], bool):
                 raise ValueError('加速模式参数必须为布尔值')
+            if 'draft' in draft and not isinstance(draft['draft'], bool):
+                raise ValueError('样片模式参数必须为布尔值')
             if not isinstance(refs, list) or len(refs) > (10 if draft.get('model') in QWEN_IMAGE21_IDS else 8) or any(not isinstance(ref, str) or not ID.fullmatch(ref) for ref in refs):
                 raise ValueError('参考图片列表不正确')
             for key in ('width', 'height', 'steps', 'seed', 'denoise', 'duration', 'cfg', 'standard_steps'):

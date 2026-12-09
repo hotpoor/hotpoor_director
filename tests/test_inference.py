@@ -13,12 +13,14 @@ from tornado.web import HTTPError
 
 from backend import aliyun_video
 from backend.inference import (BY_ID, InferenceManager, InferenceSettingsHandler, InferenceTestHandler,
-    ProviderError, api, discover_models, load_key, payload_for, public_url, save_key, serve_output, submit)
+    DRAFT_TTL_CHANGE_MS, ProviderError, api, discover_models, draft_expiration, load_key, payload_for,
+    public_url, reported_draft_expiration, save_key, serve_output, submit)
 from backend.generation import CancelGenerationHandler, OutputHandler
 from backend.kling_native import submit_path
 
 IMAGE='si:dola-seedream-5-0-pro-260628'
 VIDEO='si:dreamina-seedance-2-0-260128-max'
+SEEDANCE_DRAFT='si:dreamina-seedance-2-5-260628-max'
 KEY='fake-test-key-only'
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV3sAAAAASUVORK5CYII=')
 
@@ -461,6 +463,75 @@ def test_submit_is_idempotent_and_does_not_persist_arbitrary_secret_fields(tmp_p
         with patch('backend.inference.owned',fetch),patch('backend.inference.discover_models',AsyncMock(return_value=[{'id':BY_ID[IMAGE]['remote_model'],'type':'image'}])):await submit(h,'p',data);await submit(h,'p',data)
     asyncio.run(run());assert manager.launch.call_count==1
     assert KEY not in str(pool.rows)
+
+
+def test_seedance_draft_is_480p_and_opt_in():
+    data = dict(prompt='a quiet scene', resolution='4k', duration=8, ratio='9:16', generate_audio=False)
+    model = BY_ID[SEEDANCE_DRAFT]
+    normal = payload_for(model, 'text', data)
+    assert normal['resolution'] == '4k' and 'draft' not in normal
+    assert payload_for(model, 'text', {**data, 'draft': True}) == {**normal, 'resolution': '480p', 'draft': True}
+    for model_id in (VIDEO, 'si:dreamina-seedance-2-5-flash-261115-max'):
+        with pytest.raises(ValueError, match='样片'):
+            payload_for(BY_ID[model_id], 'text', {**data, 'draft': True})
+
+
+def test_seedance_draft_lifetime_uses_the_upstream_creation_time():
+    day_ms = 86_400_000
+    before = DRAFT_TTL_CHANGE_MS - 1
+    assert reported_draft_expiration({'created_at': before}) == before + 7 * day_ms
+    assert reported_draft_expiration({'created_at': '2026-10-28T10:00:00+08:00'}) == DRAFT_TTL_CHANGE_MS + 14 * day_ms
+    metadata = {'created_at': DRAFT_TTL_CHANGE_MS // 1000, 'execution_expires_after': 172800}
+    assert reported_draft_expiration({'metadata': metadata}) == draft_expiration(DRAFT_TTL_CHANGE_MS)
+
+
+@pytest.mark.parametrize('remaining_ms,resolution,status', [(1, '4k', None), (1, '1080p', None), (0, '1080p', 410), (1, '720p', 400)])
+def test_seedance_draft_final_validates_expiry_and_only_sends_task_reference(tmp_path, remaining_ms, resolution, status):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    draft_id, card_id, final_id = 'a'*32, 'b'*32, 'c'*32
+    now_ms = DRAFT_TTL_CHANGE_MS + 20 * 86_400_000
+    source_params = dict(draft=True, resolution='480p', duration=12, ratio='9:16', prompt='Sample')
+    pool = Pool({draft_id: {'body': dict(provider='service-inference', project_id='project', card_id=card_id,
+        model=SEEDANCE_DRAFT, mode='reference', status='completed', remote_task_id='mvt-sample',
+        credential_owner='owner', credential_id='legacy', params=source_params, draft_expires_at=now_ms + remaining_ms)}})
+    manager = SimpleNamespace(lock=asyncio.Lock(), launch=Mock())
+    handler = SimpleNamespace(projects=None, jobs=pool, owner='owner', finish=Mock(),
+                              settings={'config': config, 'inference_manager': manager})
+    data = dict(draft_job_id=draft_id, request_id=final_id, card_id=card_id, model=SEEDANCE_DRAFT,
+                resolution=resolution, credential_id='different-key', prompt='ignore this', duration=5)
+
+    async def fetch(pool_arg, uid, owner, kind):
+        if kind == 'project':
+            return {'body': {'canvas': {'cards': [{'id': card_id, 'type': 'video'}]}}}
+        return pool.rows[uid]
+
+    with patch('backend.inference.owned', fetch), patch('backend.inference.time.time_ns', return_value=now_ms * 1_000_000), \
+         patch('backend.inference.discover_models', AsyncMock(return_value=[{'id': BY_ID[SEEDANCE_DRAFT]['remote_model'], 'type': 'video'}])):
+        if status:
+            with pytest.raises(HTTPError) as error:
+                asyncio.run(submit(handler, 'project', data))
+            assert error.value.status_code == status
+            manager.launch.assert_not_called()
+            return
+        asyncio.run(submit(handler, 'project', data))
+
+    _, body, payload = manager.launch.call_args.args
+    assert payload == dict(model=BY_ID[SEEDANCE_DRAFT]['remote_model'], resolution=resolution,
+                           content=[{'type': 'draft_task', 'draft_task': {'id': 'mvt-sample'}}])
+    assert body['draft_job_id'] == draft_id and body['credential_id'] == 'legacy'
+    assert body['params'] == dict(resolution=resolution, duration=12, ratio='9:16', prompt='Sample')
+
+
+def test_seedance_final_expired_while_waiting_to_submit_never_calls_upstream(tmp_path):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    body = job(SEEDANCE_DRAFT, draft_source_expires_at=1, params={})
+    manager = InferenceManager(config, Pool({'final': {'body': body}}))
+    with patch('backend.inference.api', AsyncMock()) as api_call:
+        asyncio.run(manager.run('final', body, {'content': []}))
+    api_call.assert_not_awaited()
+    assert body['status'] == 'failed' and '样片已过期' in body['error']
 
 
 def test_cloud_cancel_never_calls_comfy():

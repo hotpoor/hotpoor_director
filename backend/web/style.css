@@ -55,6 +55,12 @@ img[data-preview]{cursor:zoom-in}#image-preview{position:fixed;inset:0;width:100
 #studio .frame-tools-caption{flex:none;font-size:10px;color:#777;margin-right:2px}
 #studio .video-frame-tools button{flex:none;height:30px;padding:0 9px;font-size:11px;line-height:1;letter-spacing:0;border-color:#383838;background:transparent;color:#bbb}
 #studio .video-frame-tools button:hover{background:#292929;border-color:#555;color:#eee}
+.draft-result{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 0;border-bottom:1px solid #303030}
+.draft-result>div{flex:1 0 145px;min-width:0}
+.draft-result strong,.draft-result small{display:block}
+.draft-result small{margin-top:3px;color:#aaa;font-size:11px;line-height:1.4}
+#studio .draft-result label{margin:0}
+#studio .draft-result select{margin:2px 0 0;padding:5px 8px}
 .frame-tools-divider{height:16px;width:1px;background:#343434;margin:0 2px;flex:none}
 .frame-time-group{display:flex;align-items:center;gap:8px;margin-left:auto;min-width:0}
 #studio .frame-time-input{display:flex;align-items:center;flex-direction:row;gap:2px;width:72px;height:30px;margin:0;padding:0 7px;background:#151515;border:1px solid #393939;border-radius:5px}

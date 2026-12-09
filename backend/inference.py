@@ -8,6 +8,7 @@ import re
 import socket
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -26,6 +27,9 @@ ACTIVE = ('submitting', 'queued', 'running')
 RATIOS = ['16:9','4:3','1:1','3:4','9:16','21:9']
 MAX_OUTPUT = 210 * 1024 * 1024
 VIDEO_REFERENCE_TTL = 60 * 60
+# 2026-10-28 10:00 in China, when Seedance extended the draft task lifetime.
+DRAFT_TTL_CHANGE_MS = int(datetime(2026, 10, 28, 2, tzinfo=timezone.utc).timestamp() * 1000)
+DRAFT_EXPIRED = '样片已过期，请重新生成样片后再转成片'
 
 
 def load_keys(config):
@@ -438,6 +442,9 @@ async def resolve_references(handler, data, *, expires_in=TTL):
 
 
 def payload_for(model, mode, data):
+    draft = data.get('draft', False)
+    if not isinstance(draft, bool) or (draft and not model.get('draft_final_resolutions')):
+        raise ValueError('此模型不支持该样片设置')
     prompt = data.get('prompt')
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000:
         raise ValueError('请填写提示词（最多 12000 字符）')
@@ -515,7 +522,7 @@ def payload_for(model, mode, data):
     minimum,maximum=model.get('min_duration',4),model.get('max_duration',15)
     if not (video_edit or (wan and duration == -1)) and (not isinstance(duration, (int, float)) or isinstance(duration, bool) or duration != int(duration) or not minimum <= duration <= maximum):
         raise ValueError(f'视频时长需为 {minimum}–{maximum} 秒整数')
-    resolution = data.get('resolution', model['resolutions'][0])
+    resolution = '480p' if draft else data.get('resolution', model['resolutions'][0])
     if video_edit or (wan and mode == 'edit'):
         ratio = 'adaptive'
     if resolution not in model['resolutions'] or ratio not in RATIOS + (['adaptive'] if wan or video_edit or (model['api_version']=='v1' and images) else []):
@@ -544,11 +551,36 @@ def payload_for(model, mode, data):
             raise ValueError('请填写首帧图片 URL')
         add('image',first,'first_frame'); add('image',last,'last_frame')
     p = dict(model=model['remote_model'], content=content, duration=int(duration), resolution=resolution, ratio=ratio)
+    if draft:
+        p['draft'] = True
     if model['api_version']=='v2' or wan:
         if not isinstance(data.get('generate_audio',True), bool):
             raise ValueError('音频选项格式不正确')
         p['generate_audio'] = data.get('generate_audio',True)
     return p
+
+
+def draft_expiration(created_at_ms):
+    days = 14 if created_at_ms >= DRAFT_TTL_CHANGE_MS else 7
+    return created_at_ms + days * 24 * 60 * 60 * 1000
+
+
+def reported_draft_expiration(task):
+    metadata = task.get('metadata')
+    created_at = task.get('created_at') or (metadata.get('created_at') if isinstance(metadata, dict) else None)
+    if isinstance(created_at, str):
+        try:
+            created_at = datetime.fromisoformat(created_at)
+        except ValueError:
+            return None
+        if created_at.tzinfo is None:
+            return None
+        created_at = created_at.timestamp()
+    if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
+        if 1_000_000_000 <= created_at < 10_000_000_000:
+            created_at *= 1000
+        if 1_000_000_000_000 <= created_at < 10_000_000_000_000:
+            return draft_expiration(int(created_at))
 
 
 async def download(url, destination):
@@ -822,7 +854,7 @@ class InferenceManager:
             if payload is not None:
                 async with self.slots:
                     await self.update(job_id,status='running')
-                    if '/api/storage/uploads/' in json.dumps(body.get('params',{})):
+                    if not body.get('draft_job_id') and '/api/storage/uploads/' in json.dumps(body.get('params',{})):
                         from types import SimpleNamespace
                         reader=SimpleNamespace(projects=self.pool,owner=body['owner_id'],settings={'config':self.config})
                         expires_in = VIDEO_REFERENCE_TTL if body['type'] == 'video' else TTL
@@ -839,6 +871,9 @@ class InferenceManager:
                     else:
                         endpoint = '/' + model['api_version'] + '/video/generate'
                     await self.mark_stage(job_id,body,'requesting_upstream',once=True)
+                    expires_at = body.get('draft_source_expires_at')
+                    if expires_at is not None and time.time_ns() // 1_000_000 >= expires_at:
+                        raise ProviderError(DRAFT_EXPIRED)
                     response = await api(key, endpoint, payload)
                     await self.mark_stage(job_id,body,'upstream_accepted',once=True)
                 cost = reported_cost(response)
@@ -862,7 +897,11 @@ class InferenceManager:
                 if not isinstance(remote_id,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,200}',remote_id):
                     raise ProviderError('提交响应未返回任务 ID；请在服务控制台确认，勿重复提交')
                 body['remote_task_id']=remote_id
-                await self.update(job_id,remote_task_id=remote_id,status='queued',remote_status=task.get('status','pending'),progress=remote_progress(task))
+                draft_fields = {}
+                if payload.get('draft') is True:
+                    draft_fields['draft_expires_at'] = reported_draft_expiration(task) or body['draft_expires_at']
+                    body.update(draft_fields)
+                await self.update(job_id,remote_task_id=remote_id,status='queued',remote_status=task.get('status','pending'),progress=remote_progress(task),**draft_fields)
             interval = self.poll_intervals[model['api_version']]
             retries = 0
             while True:
@@ -875,6 +914,11 @@ class InferenceManager:
                         task = response.get('task')
                     if not isinstance(task,dict):
                         raise ProviderError('任务查询响应不完整，稍后重试')
+                    if body.get('params', {}).get('draft') is True:
+                        expires_at = reported_draft_expiration(task)
+                        if expires_at and expires_at != body.get('draft_expires_at'):
+                            body['draft_expires_at'] = expires_at
+                            await self.update(job_id, draft_expires_at=expires_at)
                     cost = reported_cost(task if body.get('pending_outputs') else response)
                     if cost:
                         await self.update(job_id, cost=cost, cost_checked_at=int(time.time() * 1000))
@@ -935,10 +979,34 @@ async def submit(handler, project_id, data):
     job_id=data.get('request_id')
     if not isinstance(job_id,str) or not ID.fullmatch(job_id):
         raise tornado.web.HTTPError(400,reason='请求 UUID 不正确')
-    try:
-        payload=payload_for(model,data.get('mode'),await resolve_references(handler,data))
-    except (ValueError,TypeError,OverflowError) as error:
-        raise tornado.web.HTTPError(400,reason=str(error))
+    draft_job_id = data.get('draft_job_id')
+    draft_job = None
+    if draft_job_id is not None:
+        if not model.get('draft_final_resolutions') or not isinstance(draft_job_id, str) or not ID.fullmatch(draft_job_id):
+            raise tornado.web.HTTPError(400, reason='样片任务参数不正确')
+        draft_job = (await owned(handler.jobs, draft_job_id, handler.owner, 'generation'))['body']
+        if (draft_job['project_id'] != project_id or draft_job['card_id'] != card['id'] or
+                draft_job.get('provider') != PROVIDER or draft_job['model'] != model['id']):
+            raise tornado.web.HTTPError(404, reason='该卡片没有这条样片记录')
+        remote_id = draft_job.get('remote_task_id')
+        if (draft_job['status'] != 'completed' or draft_job.get('params', {}).get('draft') is not True or
+                not isinstance(remote_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', remote_id)):
+            raise tornado.web.HTTPError(400, reason='请使用已完成的样片生成成片')
+        expires_at = draft_job.get('draft_expires_at') or draft_expiration(draft_job['submitted_at'])
+        if time.time_ns() // 1_000_000 >= expires_at:
+            raise tornado.web.HTTPError(410, reason=DRAFT_EXPIRED)
+        resolution = data.get('resolution', model['draft_final_resolutions'][0])
+        if resolution not in model['draft_final_resolutions']:
+            raise tornado.web.HTTPError(400, reason='样片转成片请选择 1080p 或 4K')
+        payload = dict(model=model['remote_model'], resolution=resolution,
+                       content=[{'type': 'draft_task', 'draft_task': {'id': remote_id}}])
+        mode = draft_job['mode']
+    else:
+        mode = data.get('mode')
+        try:
+            payload = payload_for(model, mode, await resolve_references(handler, data))
+        except (ValueError,TypeError,OverflowError) as error:
+            raise tornado.web.HTTPError(400,reason=str(error))
     personal = handler.settings
     owner_settings = handler.application.settings if personal['config'].get('cloud_mode') else personal
     shared = load_canvas_resources(owner_settings['config'], project_id)
@@ -947,9 +1015,14 @@ async def submit(handler, project_id, data):
     settings = owner_settings if key_ids else team or personal
     config = settings['config']
     manager = settings['inference_manager']
+    actor = getattr(handler, 'user', {'user_id': handler.owner})
+    credential_owner = config.get('cloud_owner', actor['user_id'])
     async with manager.lock:
         credentials = load_keys(config)
-        credential = key_profile(selected_generation_keys(credentials, key_ids), data.get('credential_id') or None)
+        credential_id = (draft_job if draft_job else data).get('credential_id')
+        credential = key_profile(selected_generation_keys(credentials, key_ids), credential_id or None)
+        if draft_job and (not credential_id or not credential or credential_owner != draft_job.get('credential_owner')):
+            raise tornado.web.HTTPError(403, reason='请使用创建样片时的生成 AK')
         destination = 'cloud' if config.get('cloud_mode') else data.get('output_storage', 'local')
         if destination not in ('local', 'cloud'):
             raise tornado.web.HTTPError(400, reason='结果保存位置不正确')
@@ -976,8 +1049,11 @@ async def submit(handler, project_id, data):
         if model['remote_model'] not in {m['id'] for m in credential['models']}:raise tornado.web.HTTPError(403,reason='所选 AK 的模型列表不包含此模型，请在卡片选择其他 AK 或模型')
         # Explicit allowlist keeps credentials and arbitrary client fields out of history.
         fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr','aliyun_task_type')
-        params={k:data[k] for k in fields if k in data}
+        source_params = draft_job['params'] if draft_job else data
+        params = {k: source_params[k] for k in fields if k in source_params}
         params.update({k:payload[k] for k in ('size','resolution','ratio','duration','generate_audio') if k in payload})
+        if payload.get('draft') is True:
+            params['draft'] = True
         if model.get('image_api') == 'grok':
             params.update(size=payload['resolution'], ratio=payload['aspect_ratio'], n=payload['n'])
         if model.get('native_api') == 'kling':
@@ -993,10 +1069,13 @@ async def submit(handler, project_id, data):
                           ratio=settings.get('ratio', 'adaptive'), duration=settings.get('duration', -1))
             if 'audio' in settings:
                 params['generate_audio'] = settings['audio']
-        actor = getattr(handler, 'user', {'user_id': handler.owner})
-        body=dict(provider=PROVIDER,kind='generation',credential_owner=config.get('cloud_owner',actor['user_id']),created_by=actor,credential_id=credential['id'],credential_name=credential['name'],owner_id=handler.owner,project_id=project_id,card_id=card['id'],
-                  type=card['type'],model=model['id'],mode=data['mode'],params=params,refs=[],ref_info={},
+        body=dict(provider=PROVIDER,kind='generation',credential_owner=credential_owner,created_by=actor,credential_id=credential['id'],credential_name=credential['name'],owner_id=handler.owner,project_id=project_id,card_id=card['id'],
+                  type=card['type'],model=model['id'],mode=mode,params=params,refs=[],ref_info={},
                   status='submitting',outputs=[],usage={'tokens':None},submitted_at=time.time_ns()//1_000_000, **storage_fields)
+        if draft_job:
+            body.update(draft_job_id=draft_job_id, draft_source_expires_at=expires_at)
+        if payload.get('draft') is True:
+            body['draft_expires_at'] = draft_expiration(body['submitted_at'])
         if key_ids:
             body['canvas_credentials'] = True
         if config.get('generation_worker'):

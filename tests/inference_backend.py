@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from backend.config import load_config
@@ -157,6 +158,15 @@ async def fake_api(key,path,data=None):
                                  'outputs':[{'type':'video','url':'https://fixture.example/video.mp4'}],
                                  'usage':{'output_duration':'10'}}]}
     if data is not None and path.endswith('/video/generate'):
+        if path == '/v2/video/generate' and data.get('draft') is True:
+            assert key == fake_key and data['model'] == 'dreamina-seedance-2-5-260628-max' and data['resolution'] == '480p'
+            expired = data['content'][0]['text'] == '已过期的样片'
+            remote_id = 'mvt-expired-draft' if expired else 'mvt-current-draft'
+            return {'task': {'id': remote_id, 'status': 'pending', 'created_at': int(time.time()) - (15 * 86400 if expired else 0)}}
+        if path == '/v2/video/generate' and data['content'][0]['type'] == 'draft_task':
+            assert key == fake_key and data == {'model': 'dreamina-seedance-2-5-260628-max', 'resolution': '4k',
+                                               'content': [{'type': 'draft_task', 'draft_task': {'id': 'mvt-current-draft'}}]}
+            return {'task': {'id': 'mvt-final-from-draft', 'status': 'pending'}}
         remote_id='mvt-'+str(len(calls)+1);calls[remote_id]=0
         return {'task':{'id':remote_id,'status':'pending'}}
     if data is None and '/video/tasks/' in path:
