@@ -232,6 +232,70 @@ def test_super_admin_pins_one_user_and_reads_only_requested_configuration(gatewa
     assert client.post(lookup, json=requested).status_code == 403
 
 
+def test_super_admin_finds_team_invites_by_owner_or_invited_email(gateway, monkeypatch):
+    from unittest.mock import Mock
+
+    import director
+    import director_collaboration
+
+    client, app, (admin, owner) = gateway
+    monkeypatch.setattr(director, 'is_super_admin', lambda user_id: user_id == admin['user_id'])
+    delivery = Mock()
+    monkeypatch.setattr(director_collaboration, 'send_team_invitation', delivery)
+    members = '/hotpoor/director/api/team/members'
+    admin_page = '/hotpoor/director/admin'
+    lookup = admin_page + '/api/configurations'
+    issue_key = admin_page + '/api/access-keys'
+    invited_id = uuid.uuid4().hex
+    email = 'lookup-team-' + invited_id + '@example.com'
+    invited_login = 'email:' + email
+    request = {'email': email, 'user_id': invited_id, 'purpose': '验证团队成员归属'}
+
+    login(client, owner)
+    invite = client.post(members, json={'login': email})
+    assert invite.status_code == 200 and invite.json()['pending'] and invite.json()['email_status'] == 'sent'
+    member_id = invite.json()['id']
+    assert delivery.call_args.args[0] == email
+
+    login(client, admin)
+    page = client.get(admin_page)
+    assert page.status_code == 200 and 'id="team-invitations"' in page.text
+    overview = client.post(lookup, json={'email': owner['login'][6:]}).json()
+    row = next(invite for invite in overview['team_invitations'] if invite['email'] == email)
+    assert row['owner_id'] == owner['user_id'] and row['owner_email'] == owner['login'][6:]
+    assert row['membership_status'] == 'pending' and row['email_status'] == 'sent'
+    assert client.post(lookup, json={'email': admin['login'][6:]}).json()['team_invitations'] == []
+
+    response = client.post(lookup, json={'email': ' ' + email.upper() + ' '})
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    invited = response.json()
+    assert invited['account_status'] == 'pending' and invited['user_id'] is None and invited['email'] == email
+    assert invited['team_invitations'] == [row]
+    assert set(invited).isdisjoint({'storage', 'inference', 'management', 'access_keys'})
+    assert client.post(issue_key, json=request).status_code == 409
+
+    with app.db() as conn:
+        conn.execute('INSERT INTO auth_accounts(user_id) VALUES(%s)', (invited_id,))
+        conn.execute('INSERT INTO index_login(login,user_id) VALUES(%s,%s)', (invited_login, invited_id))
+    assert client.post(lookup, json={'email': email}).json()['user_id'] is None
+    with app.db() as conn:
+        conn.execute('UPDATE index_login SET email_verified=true WHERE login=%s', (invited_login,))
+
+    member = client.post(lookup, json={'email': email}).json()
+    assert member['account_status'] == 'active' and member['user_id'] == invited_id
+    assert member['team_invitations'] == [{**row, 'membership_status': 'active'}]
+    assert member['storage'] == member['inference'] == member['access_keys'] == []
+    credential = client.post(issue_key, json=request)
+    assert credential.status_code == 201
+    bearer = {'Authorization': 'Bearer ' + credential.json()['access_key']}
+    assert client.get('/hotpoor/director/api/me', headers=bearer).json()['user_id'] == invited_id
+
+    login(client, owner)
+    assert client.post(members + '/' + member_id, json={}).status_code == 200
+    login(client, admin)
+    assert client.post(lookup, json={'email': email}).json()['team_invitations'] == []
+
+
 def test_device_authorization_scoping_revocation_and_expiry(gateway):
     c, app, users = gateway
     c.cookies.clear(); c.headers.clear()
