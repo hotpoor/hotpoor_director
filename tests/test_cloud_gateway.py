@@ -56,6 +56,118 @@ def login(client, user):
     client.headers['Origin'] = 'https://api.xialiwei.com'
 
 
+def test_super_admin_pins_one_user_and_reads_only_requested_configuration(gateway, service):
+    client, app, users = gateway
+    config, _ = service
+    admin_id = uuid.uuid4().hex
+    admin_login = 'device:director-admin-test-' + admin_id
+    admin = {'token': secrets.token_urlsafe(32)}
+    target_id = uuid.uuid4().hex
+    target_email = 'lookup-' + target_id + '@example.com'
+    target = {'token': secrets.token_urlsafe(32)}
+    pinned_email = 'email:1020517891@qq.com'
+    page = '/hotpoor/director/admin'
+    lookup = page + '/api/configurations'
+    me = '/hotpoor/director/api/me'
+    requested = {'email': target_email}
+
+    def migrate():
+        subprocess.run([str(config['pg_bin'] / 'psql'), '-d', 'postgres', '-f',
+                        str(API_ROOT / 'sql/director-super-admin.psql')],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+
+    login(client, users[0])
+    assert client.get(me).status_code == 200
+    assert client.get(page).status_code == 403
+    migrate()
+    with app.db() as conn:
+        assert conn.execute('SELECT user_id FROM director_admin.account').fetchone() is None
+        conn.execute('INSERT INTO auth_accounts(user_id) VALUES(%s)', (admin_id,))
+        conn.execute('INSERT INTO index_login(login,user_id) VALUES(%s,%s),(%s,%s)',
+                     (admin_login, admin_id, pinned_email, admin_id))
+        conn.execute('INSERT INTO auth_sessions(token_hash,login,expires_at) VALUES(%s,%s,%s)',
+                     (app.digest(admin['token']), admin_login, app.now() + 600000))
+        conn.execute('INSERT INTO auth_accounts(user_id) VALUES(%s)', (target_id,))
+        conn.execute('INSERT INTO index_login(login,user_id,email_verified) VALUES(%s,%s,true)',
+                     ('email:' + target_email, target_id))
+        conn.execute('INSERT INTO auth_sessions(token_hash,login,expires_at) VALUES(%s,%s,%s)',
+                     (app.digest(target['token']), 'email:' + target_email, app.now() + 600000))
+    migrate()
+    login(client, admin)
+    assert client.get(page).status_code == 403
+    with app.db() as conn:
+        conn.execute('UPDATE index_login SET email_verified=true WHERE login=%s', (pinned_email,))
+    migrate()
+
+    client.cookies.clear()
+    assert client.get(page, follow_redirects=False).status_code == 303
+    assert client.post(lookup, json=requested).status_code == 401
+    login(client, users[0])
+    assert client.get(page).status_code == 403
+    assert client.post(lookup, json=requested).status_code == 403
+    assert 'super_admin' not in client.get(me).json()
+
+    login(client, admin)
+    response = client.get(page)
+    assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
+    assert all(f'id="{name}"' in response.text for name in ('storage', 'inference', 'management'))
+    assert client.get(page + '/admin.js').status_code == 200
+    assert client.get(page + '/admin.css').status_code == 200
+    assert client.get(me).json()['super_admin'] is True
+    assert client.post(lookup, json=requested, headers={'Origin': 'https://another.example'}).status_code == 403
+    assert client.post(lookup, json=requested, headers={'X-Director-Share': 'example'}).status_code == 403
+    assert client.post(lookup, json={'email': 'bad-email'}).status_code == 422
+    assert client.post(lookup, json={'email': 'unknown@example.com'}).status_code == 404
+    key = client.post('/hotpoor/director/auth/keys', json={'name': 'Admin test', 'expires_at': None}).json()['access_key']
+    assert client.post(lookup, json=requested, headers={'Authorization': 'Bearer ' + key}).status_code == 403
+    assert 'super_admin' not in client.get(me, headers={'Authorization': 'Bearer ' + key}).json()
+
+    root = Path(os.environ['DIRECTOR_DATA_DIR'])
+    directory = root / target_id
+    empty = client.post(lookup, json=requested)
+    assert empty.status_code == 200 and empty.json()['storage'] == [] and empty.json()['inference'] == []
+    assert not directory.exists()
+    directory.mkdir(parents=True)
+    (directory / '.cloud-storage.json').write_text(json.dumps({'active_provider': 'qiniu', 'profiles': {'qiniu': {
+        'provider': 'qiniu', 'bucket_name': 'director-test', 'region': 'z0', 'endpoint': 'https://up-z0.qiniup.com',
+        'domain': 'https://cdn.example.com', 'access_key_id': 'private-1', 'access_key_secret': 'private-2',
+        'extra_secret': 'private-3',
+    }}}))
+    (directory / '.service-inference.json').write_text(json.dumps({'active_key_id': 'app', 'keys': [{
+        'id': 'app', 'name': 'App AK', 'api_key': 'private-4', 'management_key_id': 'manager',
+        'models': [{'id': 'fixture-model', 'type': 'llm'}], 'models_checked_at': 1733333333,
+    }]}))
+    (directory / '.service-inference-management.json').write_text(json.dumps({'active_key_id': None,
+        'enabled_key_ids': [], 'keys': [
+            {'id': 'manager', 'name': 'Management AK', 'api_key': 'private-5', 'organization_id': 'fixture-org'}
+        ]}))
+    response = client.post(lookup, json={'email': ' ' + requested['email'].upper() + ' '})
+    assert response.status_code == 200, response.text
+    assert response.headers['cache-control'] == 'no-store'
+    assert 'private-' not in response.text and 'api_key' not in response.text
+    data = response.json()
+    assert (data['user_id'], data['email']) == (target_id, target_email)
+    assert data['storage'][0]['active'] and data['storage'][0]['credentials_configured']
+    assert data['storage'][0]['bucket_name'] == 'director-test'
+    assert data['storage'][0]['access_domain'] == 'https://cdn.example.com'
+    assert data['inference'][0]['management_key_id'] == data['management'][0]['id']
+    assert data['inference'][0]['model_ids'] == ['fixture-model']
+    assert data['inference'][0]['enabled'] and not data['management'][0]['enabled']
+    other = client.post(lookup, json={'email': users[1]['login'][6:]}).json()
+    assert other['storage'] == other['inference'] == other['management'] == []
+
+    with app.db() as conn:
+        conn.execute('UPDATE index_login SET user_id=%s WHERE login=%s', (target_id, pinned_email))
+        perms = conn.execute("""SELECT has_table_privilege('xialiwei_app', 'director_admin.account', 'SELECT') AS readable,
+            has_table_privilege('xialiwei_app', 'director_admin.account', 'INSERT,UPDATE,DELETE') AS writable""").fetchone()
+        assert perms == {'readable': True, 'writable': False}
+    migrate()
+    assert client.get(me).json()['super_admin'] is True
+    login(client, target)
+    assert client.get(page).status_code == 403
+    assert client.post(lookup, json=requested).status_code == 403
+
+
 def test_device_authorization_scoping_revocation_and_expiry(gateway):
     c, app, users = gateway
     c.cookies.clear(); c.headers.clear()
