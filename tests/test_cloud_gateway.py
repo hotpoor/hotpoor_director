@@ -1,5 +1,6 @@
 """Cloud gateway against disposable PostgreSQL; no production credentials or network APIs."""
 import os
+from concurrent.futures import ThreadPoolExecutor
 import importlib
 import json
 import secrets
@@ -68,8 +69,12 @@ def test_super_admin_pins_one_user_and_reads_only_requested_configuration(gatewa
     pinned_email = 'email:1020517891@qq.com'
     page = '/hotpoor/director/admin'
     lookup = page + '/api/configurations'
+    issue = page + '/api/access-keys'
+    keys = '/hotpoor/director/auth/keys'
     me = '/hotpoor/director/api/me'
     requested = {'email': target_email}
+    temporary_request = {**requested, 'user_id': target_id, 'purpose': '协助检查桌面同步',
+                         'scope': 'generation', 'minutes': 15}
 
     def migrate():
         subprocess.run([str(config['pg_bin'] / 'psql'), '-d', 'postgres', '-f',
@@ -102,30 +107,35 @@ def test_super_admin_pins_one_user_and_reads_only_requested_configuration(gatewa
     client.cookies.clear()
     assert client.get(page, follow_redirects=False).status_code == 303
     assert client.post(lookup, json=requested).status_code == 401
+    assert client.post(issue, json=temporary_request).status_code == 401
     login(client, users[0])
     assert client.get(page).status_code == 403
     assert client.post(lookup, json=requested).status_code == 403
+    assert client.post(issue, json=temporary_request).status_code == 403
     assert 'super_admin' not in client.get(me).json()
 
     login(client, admin)
     response = client.get(page)
     assert response.status_code == 200 and response.headers['cache-control'] == 'no-store'
-    assert all(f'id="{name}"' in response.text for name in ('storage', 'inference', 'management'))
+    assert all(f'id="{name}"' in response.text for name in ('access-keys', 'storage', 'inference', 'management'))
     assert client.get(page + '/admin.js').status_code == 200
     assert client.get(page + '/admin.css').status_code == 200
     assert client.get(me).json()['super_admin'] is True
     assert client.post(lookup, json=requested, headers={'Origin': 'https://another.example'}).status_code == 403
     assert client.post(lookup, json=requested, headers={'X-Director-Share': 'example'}).status_code == 403
+    assert client.post(issue, json=temporary_request, headers={'Origin': 'https://another.example'}).status_code == 403
     assert client.post(lookup, json={'email': 'bad-email'}).status_code == 422
     assert client.post(lookup, json={'email': 'unknown@example.com'}).status_code == 404
     key = client.post('/hotpoor/director/auth/keys', json={'name': 'Admin test', 'expires_at': None}).json()['access_key']
     assert client.post(lookup, json=requested, headers={'Authorization': 'Bearer ' + key}).status_code == 403
+    assert client.post(issue, json=temporary_request, headers={'Authorization': 'Bearer ' + key}).status_code == 403
     assert 'super_admin' not in client.get(me, headers={'Authorization': 'Bearer ' + key}).json()
 
     root = Path(os.environ['DIRECTOR_DATA_DIR'])
     directory = root / target_id
     empty = client.post(lookup, json=requested)
     assert empty.status_code == 200 and empty.json()['storage'] == [] and empty.json()['inference'] == []
+    assert empty.json()['access_keys'] == []
     assert not directory.exists()
     directory.mkdir(parents=True)
     (directory / '.cloud-storage.json').write_text(json.dumps({'active_provider': 'qiniu', 'profiles': {'qiniu': {
@@ -155,6 +165,60 @@ def test_super_admin_pins_one_user_and_reads_only_requested_configuration(gatewa
     assert data['inference'][0]['enabled'] and not data['management'][0]['enabled']
     other = client.post(lookup, json={'email': users[1]['login'][6:]}).json()
     assert other['storage'] == other['inference'] == other['management'] == []
+
+    login(client, target)
+    ordinary = client.post(keys, json={'name': '用户自建', 'expires_at': None}).json()['access_key']
+    ordinary_id = client.get(keys).json()['keys'][0]['key_id']
+    login(client, admin)
+    assert client.post(issue, json=temporary_request).status_code == 409
+    overview = client.post(lookup, json=requested)
+    assert ordinary not in overview.text
+    assert overview.json()['access_keys'] == [{'label': '用户自建', 'scope': 'sync', 'expires_at': None}]
+    login(client, target)
+    assert client.post(f'{keys}/{ordinary_id}/revoke', json={}).status_code == 200
+
+    login(client, admin)
+    assert client.post(issue, json={**temporary_request, 'purpose': '  '}).status_code == 422
+    assert client.post(issue, json={**temporary_request, 'minutes': 1441}).status_code == 422
+    assert client.post(issue, json={**temporary_request, 'user_id': admin_id}).status_code == 409
+    response = client.post(issue, json=temporary_request)
+    assert response.status_code == 201 and response.headers['cache-control'] == 'no-store', response.text
+    issued = response.json()
+    assert issued['label'] == '超级管理员创建 · 协助检查桌面同步'
+    assert client.post(issue, json=temporary_request).status_code == 409
+    overview = client.post(lookup, json=requested)
+    assert issued['access_key'] not in overview.text
+    assert overview.json()['access_keys'] == [{k: issued[k] for k in ('label', 'scope', 'expires_at')}]
+    bearer = {'Authorization': 'Bearer ' + issued['access_key']}
+    assert client.get(me, headers=bearer).json()['user_id'] == target_id
+    assert client.get('/v1/auth/me', headers=bearer).status_code in (401, 404)
+    assert all(row['label'] != issued['label'] for row in client.get(keys).json()['keys'])
+
+    login(client, target)
+    temporary = next(row for row in client.get(keys).json()['keys'] if row['temporary'])
+    assert temporary['scope'] == 'generation' and temporary['label'] == issued['label']
+    assert temporary['expires_at'] - temporary['created_at'] == 15 * 60_000
+    temporary_path = f"{keys}/{temporary['key_id']}"
+    assert client.post(temporary_path + '/reveal', json={}).json()['access_key'] == issued['access_key']
+    assert client.post(temporary_path + '/expiration', json={'expires_at': None}).status_code == 409
+
+    with app.db() as conn:
+        row = conn.execute('SELECT created_by_admin FROM director.access_keys WHERE key_id=%s', (temporary['key_id'],)).fetchone()
+        assert row['created_by_admin'] == admin_id
+        conn.execute('UPDATE director.access_keys SET expires_at=%s WHERE key_id=%s', (app.now() - 1, temporary['key_id']))
+    assert client.get(me, headers=bearer).status_code == 401
+    assert client.post(temporary_path + '/reveal', json={}).status_code == 404
+    login(client, admin)
+    assert client.post(lookup, json=requested).json()['access_keys'] == []
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = list(executor.map(lambda _: client.post(issue, json=temporary_request), range(2)))
+    assert sorted(attempt.status_code for attempt in attempts) == [201, 409]
+    new_key = next(attempt.json()['access_key'] for attempt in attempts if attempt.status_code == 201)
+    login(client, target)
+    active = next(row for row in client.get(keys).json()['keys'] if row['temporary'] and row['can_reveal'])
+    assert client.post(f"{keys}/{active['key_id']}/revoke", json={}).status_code == 200
+    assert client.get(me, headers={'Authorization': 'Bearer ' + new_key}).status_code == 401
+    login(client, admin)
 
     with app.db() as conn:
         conn.execute('UPDATE index_login SET user_id=%s WHERE login=%s', (target_id, pinned_email))
