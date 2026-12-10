@@ -264,6 +264,7 @@ def test_super_admin_finds_team_invites_by_owner_or_invited_email(gateway, monke
     row = next(invite for invite in overview['team_invitations'] if invite['email'] == email)
     assert row['owner_id'] == owner['user_id'] and row['owner_email'] == owner['login'][6:]
     assert row['membership_status'] == 'pending' and row['email_status'] == 'sent'
+    assert row['account_status'] == 'pending' and row['user_id'] is None and row['access_key_count'] is None
     assert client.post(lookup, json={'email': admin['login'][6:]}).json()['team_invitations'] == []
 
     response = client.post(lookup, json={'email': ' ' + email.upper() + ' '})
@@ -283,12 +284,20 @@ def test_super_admin_finds_team_invites_by_owner_or_invited_email(gateway, monke
 
     member = client.post(lookup, json={'email': email}).json()
     assert member['account_status'] == 'active' and member['user_id'] == invited_id
-    assert member['team_invitations'] == [{**row, 'membership_status': 'active'}]
+    joined_row = {**row, 'membership_status': 'active', 'account_status': 'active', 'user_id': invited_id, 'access_key_count': 0}
+    assert member['team_invitations'] == [joined_row]
     assert member['storage'] == member['inference'] == member['access_keys'] == []
+    assert joined_row in client.post(lookup, json={'email': owner['login'][6:]}).json()['team_invitations']
     credential = client.post(issue_key, json=request)
     assert credential.status_code == 201
     bearer = {'Authorization': 'Bearer ' + credential.json()['access_key']}
     assert client.get('/hotpoor/director/api/me', headers=bearer).json()['user_id'] == invited_id
+    overview = client.post(lookup, json={'email': owner['login'][6:]})
+    assert {**joined_row, 'access_key_count': 1} in overview.json()['team_invitations']
+    assert credential.json()['access_key'] not in overview.text
+    with app.db() as conn:
+        conn.execute('UPDATE director.access_keys SET expires_at=%s WHERE user_id=%s', (app.now() - 1, invited_id))
+    assert joined_row in client.post(lookup, json={'email': owner['login'][6:]}).json()['team_invitations']
 
     login(client, owner)
     assert client.post(members + '/' + member_id, json={}).status_code == 200
