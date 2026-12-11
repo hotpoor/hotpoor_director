@@ -475,6 +475,7 @@ a[href^="file://"]:hover{color:#f4c078}
   border-radius:10px; box-shadow:0 8px 22px #0008; overscroll-behavior:contain;
 }
 #studio #generation-chat label:not([hidden]) { display:grid; gap:4px; min-width:0; margin:0; }
+#studio #generation-chat #generation-chat-wan-option:not([hidden]) { display:flex; gap:8px; }
 #studio #generation-chat :is(select,input:not([type=checkbox]),#canvas-document-content) {
   width:100%; min-width:0; margin:0; padding:7px 8px; border-color:var(--chat-border); border-radius:7px;
 }

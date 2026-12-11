@@ -231,6 +231,8 @@
     }
     const current = {...defaults, ...card.drafts[card.mode], ...(card.model ? {model:card.model} : {})};
     if (prior?.model !== selectedModel || (spec && !spec.draft_final_resolutions?.length)) delete current.draft;
+    if (spec?.video_api === 'wan') current.wan_allowlist = prior?.model === selectedModel && prior.wan_allowlist === true;
+    else delete current.wan_allowlist;
     if(spec?.sizes?.length && !spec.sizes.includes(current.size))current.size=spec.sizes[0];
     if(spec?.image_api==='grok'&&!spec.ratios.includes(current.ratio))current.ratio=spec.default_ratio;
     if(spec?.resolutions?.length && !spec.resolutions.includes(current.resolution))current.resolution=defaults.resolution;
@@ -657,6 +659,7 @@
       if (!model.draft_final_resolutions?.length && (model.api_version==='v2'||wan)) {
         html+=videoOption('generate_audio', '生成音频');
       }
+      if(wan)html+=videoOption('wan_allowlist', '开白（需所选 AK 已获授权）');
     }
     const delivery=kling?'已受理的任务可在重启后继续查询。结果按提交时选定的位置归档。费用在 TokenMart 账单查看。':'图片请求完成前请保持应用开启。提交后由云端计费并处理。结果按提交时选择保存到本机或云存储；在线版保存到云存储。视频可在重启后继续查询。云端接口暂不支持取消任务。';
     return html+'</div><p class="mode-note">'+delivery+'</p><button class="generate" '+(model.available===false?'disabled':'')+'>生成'+(card.type==='image'?'图片':d.draft?'样片':'视频')+' ↗</button><p class="card-feedback" role="status"></p>';
@@ -1475,6 +1478,8 @@
   const chatPrompt = $('#generation-chat-prompt');
   const chatModel = $('#generation-chat-model');
   const chatModelLabel = $('#generation-chat-model-label');
+  const chatWanOption = $('#generation-chat-wan-option');
+  const chatWanAllowlist = $('#generation-chat-wan-allowlist');
   const chatSource = $('#generation-chat-source');
   const chatStatus = $('#generation-chat-status');
   const chatHistory = $('#generation-chat-history');
@@ -1755,6 +1760,9 @@
   }
   function syncGenerationModelLabel(){
     const selection=chatModelOptions.get(chatModel.value);
+    chatWanOption.hidden=selection?.model.video_api!=='wan';
+    if(chatWanOption.hidden||chatWanAllowlist.dataset.selection!==chatModel.value)chatWanAllowlist.checked=false;
+    chatWanAllowlist.dataset.selection=chatModel.value;
     chatModelLabel.textContent=selection?.model.name||'选择模型';
     const trigger=chatModelLabel.closest('summary');
     trigger.title=chatModel.selectedOptions[0]?.textContent||'选择生成模型';
@@ -1834,6 +1842,7 @@
     chatMode='dialogue';
     chatPrompt.value='';
     chatModel.value='';
+    chatWanAllowlist.checked=false;
     for(const {select,options} of Object.values(preferredMedia)){
       select.replaceChildren();
       options.clear();
@@ -2018,7 +2027,7 @@
     chatPrompt.focus();
   });
   chatSource.onchange = refreshGenerationChatModels;
-  async function submitChatGeneration({selection,requests,refs,report,signature,meta}){
+  async function submitChatGeneration({selection,requests,refs,report,signature,meta,wanAllowlist=false}){
     if(sendingChat||importing)throw Error('请等待当前生成提交或素材上传完成');
     if(!canBoxImport())throw Error('当前画布不可编辑');
     const {model,key}=selection, project=state.project;
@@ -2033,7 +2042,7 @@
         y:(40-viewport.y)/viewport.zoom,w:920,h:620};
     }
     sendingChat=importing=true;
-    chatPrompt.readOnly=chatModel.disabled=chatSource.disabled=true;
+    chatPrompt.readOnly=chatModel.disabled=chatSource.disabled=chatWanAllowlist.disabled=true;
     chatForm.querySelector('[type=submit]').disabled=true;
     renderChatReferences();
     try{
@@ -2050,7 +2059,8 @@
           changed();
         }
         const outputStorage=window.directorCloud||$('#asset-import-mode').value==='cloud'?'cloud':'local';
-        bodies=prepared.map(params=>({...params,...meta,card_id:card.id,credential_id:key?.id,output_storage:outputStorage}));
+        bodies=prepared.map(params=>({...params,...meta,...(model.video_api==='wan'?{wan_allowlist:wanAllowlist}:{}),
+          card_id:card.id,credential_id:key?.id,output_storage:outputStorage}));
         if(signature)pendingChatRequest={signature,body:bodies[0]};
       }
       report('保存并提交…');
@@ -2071,7 +2081,7 @@
     }finally{
       importing=sendingChat=false;
       canvasDialogue.jobsChanged();
-      chatPrompt.readOnly=chatModel.disabled=chatSource.disabled=false;
+      chatPrompt.readOnly=chatModel.disabled=chatSource.disabled=chatWanAllowlist.disabled=false;
       refreshGenerationChatModels();
       renderChatReferences();
     }
@@ -2084,11 +2094,12 @@
     if(importing){chatStatus.textContent='请等待当前素材上传完成';return;}
     const project=state.project;
     chatStatus.classList.remove('generation-error');
-    const signature=JSON.stringify([chatModel.value,prompt,chatReferences,window.directorCloud||$('#asset-import-mode').value==='cloud']);
+    const wanAllowlist=selection.model.video_api==='wan'&&chatWanAllowlist.checked;
+    const signature=JSON.stringify([chatModel.value,prompt,chatReferences,window.directorCloud||$('#asset-import-mode').value==='cloud',wanAllowlist]);
     const report=message=>{chatStatus.textContent=message;};
     let failure='';
     try{
-      const [row]=await submitChatGeneration({selection,requests:[{prompt,request_id:uid()}],refs:chatReferences,report,signature});
+      const [row]=await submitChatGeneration({selection,requests:[{prompt,request_id:uid()}],refs:chatReferences,report,signature,wanAllowlist});
       pendingChatRequest=null;
       chatPrompt.value='';
       chatReferences=[];

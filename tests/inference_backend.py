@@ -28,7 +28,7 @@ def canvas_question(message):
     return text.rsplit('【素材清单结束】\n\n', 1)[-1]
 
 
-async def fake_api(key,path,data=None):
+async def fake_api(key,path,data=None,*,wan_allowlist=False):
     if path.startswith('/manage/'):
         if key not in ('sk-mgmt-v1-ui-main-management-key', 'sk-mgmt-v1-ui-other-management-key'):
             raise inference.ProviderError('管理 AK 无效',401)
@@ -158,6 +158,9 @@ async def fake_api(key,path,data=None):
                                  'outputs':[{'type':'video','url':'https://fixture.example/video.mp4'}],
                                  'usage':{'output_duration':'10'}}]}
     if data is not None and path.endswith('/video/generate'):
+        if data['content'][0].get('text') == 'Wan3 开白验证':
+            assert path == '/v1/video/generate' and data['model'] in ('wan3.0-video', 'wan3.0-video-prime')
+            assert wan_allowlist and 'wan_allowlist' not in data
         if path == '/v2/video/generate' and data.get('draft') is True:
             assert key == fake_key and data['model'] == 'dreamina-seedance-2-5-260628-max' and data['resolution'] == '480p'
             expired = data['content'][0]['text'] == '已过期的样片'

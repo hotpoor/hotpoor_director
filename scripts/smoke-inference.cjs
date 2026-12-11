@@ -198,7 +198,40 @@ app.whenReady().then(async()=>{
       const job=history.history.find(h=>h.body.model==='si:happywan-prime');
       if(job?.body.status!=='completed'||job.body.params.aliyun_task_type!=='extend'||job.body.usage.output_video_duration!==12)
         throw Error('Aliyun job or settings were not saved · '+(job?.body.error||job?.body.status));
-      console.log('Aliyun video UI verified: model modes, controls, reference tokens, request and archive.');
+      await js(`(()=>{
+        const card=document.querySelector('[data-card="${cardId}"]');
+        const field=key=>card.querySelector('[data-field='+key+']');
+        if(field('wan_allowlist'))throw Error('HappyWan shows the Wan3 allowlist option');
+        field('model').value='si:wan3.0-video';
+        field('model').dispatchEvent(new Event('change',{bubbles:true}));
+        card.querySelector('[data-mode=text]').click();
+        if(field('wan_allowlist')?.checked!==false)throw Error('Wan3 allowlist should default off');
+        field('wan_allowlist').click();
+        field('prompt').value='Wan3 开白验证';
+        field('prompt').dispatchEvent(new Event('input',{bubbles:true}));
+        card.querySelector('.generate').click();
+      })()`);
+      await wait(`smokeApi('/api/projects/${project}/history').then(result=>result.history.some(h=>h.body.model==='si:wan3.0-video'&&h.body.remote_task_id&&h.body.params.wan_allowlist===true))`);
+      await js(`(()=>{
+        const get=id=>document.getElementById(id);
+        get('toggle-generation-chat').click();
+        document.querySelector('[data-canvas-chat-mode=generation]').click();
+        const source=get('generation-chat-source'), model=get('generation-chat-model');
+        source.value='cloud';
+        source.dispatchEvent(new Event('change'));
+        model.value='si:happywan-prime|${settings.active_key_id}';
+        model.dispatchEvent(new Event('change'));
+        const option=get('generation-chat-wan-option'), checkbox=get('generation-chat-wan-allowlist');
+        if(!option.hidden)throw Error('HappyWan chat shows the Wan3 allowlist option');
+        model.value='si:wan3.0-video-prime|${settings.active_key_id}';
+        model.dispatchEvent(new Event('change'));
+        if(option.hidden||checkbox.checked)throw Error('Wan3 Prime chat allowlist should be visible and default off');
+        checkbox.click();
+        get('generation-chat-prompt').value='Wan3 开白验证';
+        get('generation-chat-form').requestSubmit();
+      })()`);
+      await wait(`smokeApi('/api/projects/${project}/history').then(result=>result.history.some(h=>h.body.model==='si:wan3.0-video-prime'&&h.body.remote_task_id&&h.body.params.wan_allowlist===true))`);
+      console.log('Aliyun video UI verified, including Wan3 allowlist submissions from cards and generation chat.');
       win.destroy();
       return;
     }

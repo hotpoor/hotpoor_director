@@ -201,11 +201,13 @@ def provider_error_message(status, body=None, headers=None, key=''):
     return message
 
 
-async def api(key, path, data=None):
+async def api(key, path, data=None, *, wan_allowlist=False):
     headers = {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json',
                'User-Agent': 'Hotpoor-Director/0.1'}
     if path == aliyun_video.SUBMIT_PATH:
         headers['X-DashScope-Async'] = 'enable'
+    if wan_allowlist:
+        headers['X-DashScope-DataInspection'] = '{"input":"disable","output":"disable"}'
     try:
         response = await AsyncHTTPClient().fetch(HTTPRequest(BASE_URL + path,
             method='GET' if data is None else 'POST',
@@ -511,6 +513,8 @@ def payload_for(model, mode, data):
             p['image'] = images
         return p
     wan = model.get('video_api') == 'wan'
+    if wan and not isinstance(data.get('wan_allowlist', False), bool):
+        raise ValueError('开白选项格式不正确')
     video_limit = 1 if mode == 'edit' else model.get('video_ref_limit', 3)
     videos = urls(data, 'video_urls', video_limit) if mode in ('reference', 'edit') else []
     if mode == 'edit' and not videos:
@@ -874,7 +878,10 @@ class InferenceManager:
                     expires_at = body.get('draft_source_expires_at')
                     if expires_at is not None and time.time_ns() // 1_000_000 >= expires_at:
                         raise ProviderError(DRAFT_EXPIRED)
-                    response = await api(key, endpoint, payload)
+                    if model.get('video_api') == 'wan' and body.get('params', {}).get('wan_allowlist') is True:
+                        response = await api(key, endpoint, payload, wan_allowlist=True)
+                    else:
+                        response = await api(key, endpoint, payload)
                     await self.mark_stage(job_id,body,'upstream_accepted',once=True)
                 cost = reported_cost(response)
                 if cost:
@@ -1051,6 +1058,8 @@ async def submit(handler, project_id, data):
         fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr','aliyun_task_type')
         source_params = draft_job['params'] if draft_job else data
         params = {k: source_params[k] for k in fields if k in source_params}
+        if model.get('video_api') == 'wan' and 'wan_allowlist' in source_params:
+            params['wan_allowlist'] = source_params['wan_allowlist']
         params.update({k:payload[k] for k in ('size','resolution','ratio','duration','generate_audio') if k in payload})
         if payload.get('draft') is True:
             params['draft'] = True

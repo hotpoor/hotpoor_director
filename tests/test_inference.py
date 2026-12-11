@@ -465,6 +465,53 @@ def test_submit_is_idempotent_and_does_not_persist_arbitrary_secret_fields(tmp_p
     assert KEY not in str(pool.rows)
 
 
+@pytest.mark.parametrize('model_id,option,expected', [
+    ('si:wan3.0-video', {}, False),
+    ('si:wan3.0-video', {'wan_allowlist': False}, False),
+    ('si:wan3.0-video', {'wan_allowlist': True}, True),
+    ('si:wan3.0-video-prime', {'wan_allowlist': True}, True),
+    (VIDEO, {'wan_allowlist': True}, False),
+])
+def test_wan_allowlist_is_only_sent_on_opted_in_wan_submissions(tmp_path, model_id, option, expected):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    model = BY_ID[model_id]
+    pool = Pool()
+    manager = InferenceManager(config, pool)
+    job_id, card_id = 'a'*32, 'b'*32
+    handler = SimpleNamespace(projects=None, jobs=pool, owner='owner', finish=Mock(),
+                              settings={'config':config, 'inference_manager':manager})
+    project = {'body':{'canvas':{'cards':[{'id':card_id, 'type':'video'}]}}}
+    data = {'request_id':job_id, 'card_id':card_id, 'model':model_id, 'mode':'text', 'prompt':'A quiet scene', **option}
+    client = SimpleNamespace(fetch=AsyncMock(side_effect=[
+        SimpleNamespace(body=b'{"task":{"id":"test-task","status":"pending"}}', headers={}),
+        SimpleNamespace(body=b'{"task":{"id":"test-task","status":"failed"}}', headers={}),
+    ]))
+    with patch.object(manager, 'launch') as launch, \
+            patch('backend.inference.owned', AsyncMock(side_effect=[project, {'block_id':job_id,'body':{'project_id':'p'}}])), \
+            patch('backend.inference.discover_models', AsyncMock(return_value=[{'id':model['remote_model'],'type':'video'}])), \
+            patch('backend.inference.AsyncHTTPClient', return_value=client):
+        asyncio.run(submit(handler, 'p', data))
+        _, body, payload = launch.call_args.args
+        asyncio.run(manager.run(job_id, body, payload))
+
+    header = 'X-DashScope-DataInspection'
+    creation, polling = [call.args[0] for call in client.fetch.await_args_list]
+    assert creation.url.endswith(f"/{model['api_version']}/video/generate")
+    assert creation.headers.get(header) == ('{"input":"disable","output":"disable"}' if expected else None)
+    assert 'wan_allowlist' not in json.loads(creation.body)
+    assert polling.method == 'GET' and header not in polling.headers
+    if model.get('video_api') == 'wan' and option:
+        assert body['params']['wan_allowlist'] is option['wan_allowlist']
+    else:
+        assert 'wan_allowlist' not in body['params']
+
+
+def test_wan_allowlist_requires_a_boolean():
+    with pytest.raises(ValueError, match='开白选项格式'):
+        payload_for(BY_ID['si:wan3.0-video'], 'text', {'prompt':'A quiet scene', 'wan_allowlist':'true'})
+
+
 def test_seedance_draft_is_480p_and_opt_in():
     data = dict(prompt='a quiet scene', resolution='4k', duration=8, ratio='9:16', generate_audio=False)
     model = BY_ID[SEEDANCE_DRAFT]

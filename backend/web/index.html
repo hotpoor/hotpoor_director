@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101010">
   <title>Hotpoor Director · 导演工作站</title>
-  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=canvas-materials">
+  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=wan3-allowlist">
   <link rel="stylesheet" href="/static/dialogs.css?v=staged-generation">
   <link rel="stylesheet" href="/static/timeline.css">
   <link rel="stylesheet" href="/static/album.css">
@@ -109,6 +109,7 @@
                 <div class="canvas-composer-popover">
                   <label>生成方式<select id="generation-chat-source"><option value="local">本地显卡</option><option value="cloud">云端 Inference</option></select></label>
                   <label>生成模型<select id="generation-chat-model" required></select></label>
+                  <label id="generation-chat-wan-option" class="video-generation-option" hidden><input id="generation-chat-wan-allowlist" type="checkbox">开白（需所选 AK 已获授权）</label>
                 </div>
               </details>
               <button class="canvas-compose-send" type="submit" title="发送生成" aria-label="发送生成" aria-keyshortcuts="Control+Enter Meta+Enter"><span aria-hidden="true">↑</span></button>
@@ -146,7 +147,7 @@
   <script src="/static/dialogs.js?v=staged-generation"></script>
   <script src="/static/live-merge.js"></script>
   <script src="/static/canvas-dialogue.js?v=canvas-materials"></script>
-  <script src="/static/studio.js?v=grok-imagine"></script>
+  <script src="/static/studio.js?v=wan3-allowlist"></script>
   <script src="/static/speech.js"></script>
   <script src="/static/timeline.js?v=20261130-timeline-poster"></script>
   <script src="/static/album.js"></script>
