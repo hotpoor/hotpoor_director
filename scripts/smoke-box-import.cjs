@@ -37,7 +37,28 @@ app.whenReady().then(async()=>{
 
     await js(`(()=>{document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='框选引入验证';document.querySelector('#project-form').requestSubmit();})()`);
     await wait("!document.querySelector('#editor').hidden");
-    await js("document.querySelector('#add-image').click();document.querySelector('#add-image').click();document.querySelector('#add-video').click()");
+    await js(`(()=>{
+      const canvas=document.querySelector('#canvas');
+      const {cards,viewport}=directorStudio.currentProject().body.canvas;
+      canvas.dispatchEvent(new WheelEvent('wheel',{deltaX:-5000,deltaY:-1000,cancelable:true}));
+      document.querySelector('#zoom-in').click();
+      const centerX=(canvas.clientWidth/2-viewport.x)/viewport.zoom;
+      const centerY=(canvas.clientHeight/2-viewport.y)/viewport.zoom;
+      for(const type of ['image','image','video']){
+        document.querySelector('#add-'+type).click();
+        const card=cards.at(-1);
+        const bounds=document.querySelector('[data-card="'+card.id+'"]').getBoundingClientRect();
+        const view=canvas.getBoundingClientRect();
+        const dx=(bounds.left+bounds.right-view.left-view.right)/2;
+        const dy=(bounds.top+bounds.bottom-view.top-view.bottom)/2;
+        if(Math.abs(dx)>1||Math.abs(dy)>1||bounds.width>view.width||bounds.height>view.height)throw Error('New card is not centered and fully visible');
+      }
+      if(cards.map(card=>card.type).join(',')!=='image,image,video')throw Error('Rapid additions were lost or reordered');
+      if(Math.abs(cards[0].x+cards[0].w/2-centerX)>1)throw Error('First card did not use the current view');
+      for(const [i,card] of cards.entries()){
+        if(Math.abs(card.y+card.h/2-centerY)>1||i>0&&card.x<cards[i-1].x+cards[i-1].w+79)throw Error('New cards do not form a row');
+      }
+    })()`);
     await js(`(()=>{const p=directorStudio.currentProject();p.body.canvas.cards.forEach((c,i)=>Object.assign(c,{x:i*500,y:0,w:400,h:520}));Object.assign(p.body.canvas.viewport,{x:20,y:20,zoom:.5});directorStudio.changed();})()`);
     await js('directorStudio.save()');
     const project=await js('directorStudio.currentProject()');

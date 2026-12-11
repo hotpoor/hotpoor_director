@@ -1065,9 +1065,22 @@
   }
   function addCard(type) {
     if(cards().length>=200){tell('当前画布最多 200 张卡片');return;}
-    const v=state.project.body.canvas.viewport;
-    const nextX=cards().length ? Math.max(...cards().map(c=>c.x+c.w))+80 : (50-v.x)/v.zoom;
-    const card={id:uid(),type,mode:'text',x:nextX,y:cards()[0]?.y ?? (40-v.y)/v.zoom,w:920,h:Math.max(520,Math.min(720,($('#canvas').clientHeight-80)/v.zoom)),drafts:{},pins:[],pinLimit:2};
+    const {clientWidth:width,clientHeight:height}=$('#canvas');
+    const viewport=state.project.body.canvas.viewport;
+    const centerX=(width/2-viewport.x)/viewport.zoom;
+    const centerY=(height/2-viewport.y)/viewport.zoom;
+    const w=920, h=Math.max(520,Math.min(720,(height-80)/viewport.zoom));
+    const y=centerY-h/2;
+    let x=centerX-w/2;
+    const gap=80;
+    const row=cards().filter(card=>card.y<y+h && card.y+card.h>y).sort((a,b)=>a.x-b.x);
+    for(const card of row){
+      if(card.x>=x+w+gap)break;
+      if(card.x+card.w+gap>x)x=card.x+card.w+gap;
+    }
+    const card={id:uid(),type,mode:'text',x,y,w,h,drafts:{},pins:[],pinLimit:2};
+    const zoom=Math.max(.15,Math.min(viewport.zoom,(width-48)/w,(height-48)/h));
+    Object.assign(viewport,{zoom,x:width/2-(x+w/2)*zoom,y:height/2-centerY*zoom});
     cards().push(card);renderCanvas();changed();
   }
   for(const type of ['select','focusout','keyup','pointerup','input'])$('#canvas-world').addEventListener(type,rememberPromptSelection,true);
@@ -1130,8 +1143,10 @@
       card.w=card.w>=760?480:920;position(card,el);renderConnections();changed();return;
     }
     if(button.hasAttribute('data-edit-dimensions')){
-      const target=el.querySelector('.parameter-grid');target?.scrollIntoView({block:'nearest',inline:'nearest'});
-      target?.querySelector('input,select')?.focus({preventScroll:true});return;
+      const field=el.querySelector('.parameter-grid :is(select,input:not([type=checkbox])):enabled:not([readonly])');
+      field?.scrollIntoView({block:'nearest',inline:'nearest',container:'nearest'});
+      field?.focus({preventScroll:true});
+      return;
     }
     if(button.dataset.h3Preset){const d=draft(card),[w,h]=button.dataset.h3Preset.split(',').map(Number);d.width=w;d.height=h;renderCard(card);changed();return;}
     if(button.dataset.refMention){insertReferenceMention(card,el,button.dataset.refMention);return;}

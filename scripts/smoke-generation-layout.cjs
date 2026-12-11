@@ -67,17 +67,23 @@ app.whenReady().then(async()=>{
     await js(`directorStudio.openProject('${project.block_id}')`);
     await wait("document.querySelector('[data-credential]')?.value===secondKey");
     if(await js("document.querySelector('[data-field=model]').value")!=='si:dreamina-seedance-2-0-260128-max')throw Error('Model not restored');
+    await js("document.querySelector('[data-edit-dimensions]').click()");
+    if(!await js("document.activeElement.matches('[data-field=resolution]')"))throw Error('Size shortcut did not focus resolution immediately after reopening');
+    const claimCard=async()=>{
+      await wait("document.querySelector('#live-status').textContent==='协作已连接'");
+      await js(`(async()=>{const control=document.querySelector('[data-credential]');control.focus();if(!await directorEditing.claim('card:'+control.closest('[data-card]').dataset.card))throw Error('Could not claim card');})()`);
+    };
     const checkLayout=async(wide)=>{
       const result=await js(`(()=>{const card=document.querySelector('[data-card]'),left=card.querySelector('.generation-preview').getBoundingClientRect(),right=card.querySelector('.generation-editor').getBoundingClientRect(),button=card.querySelector('.generate').getBoundingClientRect(),summary=card.querySelector('.generation-size-summary').getBoundingClientRect(),canvas=document.querySelector('#canvas').getBoundingClientRect(),footer=card.querySelector('.generation-submit').getBoundingClientRect();return {side:right.left>=left.right-1,stack:right.top>=left.bottom-1,buttonVisible:button.top>=canvas.top&&button.bottom<=canvas.bottom&&button.left>=canvas.left&&button.right<=canvas.right,summaryVisible:summary.top>=canvas.top&&summary.bottom<=canvas.bottom,buttonInFooter:button.top>=footer.top&&button.bottom<=footer.bottom,editorOverflow:card.querySelector('.generation-editor').scrollWidth>card.querySelector('.generation-editor').clientWidth+1,portVisible:card.querySelector('[data-port=input]').getBoundingClientRect().left<card.getBoundingClientRect().left}})()`);
       if(!(wide?result.side:result.stack)||!result.buttonVisible||!result.summaryVisible||!result.buttonInFooter||result.editorOverflow||!result.portVisible)throw Error('Bad layout: '+JSON.stringify(result));
     };
     await checkLayout(true);
-    await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");
+    await claimCard();
     await js("(()=>{const input=document.querySelector('[data-field=duration]');input.value='7';input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.generation-editor').scrollTop=100000;document.querySelector('.generation-preview').scrollTop=100000;})()");
     if(!await js("document.querySelector('.generation-size-summary').textContent.includes('7 秒')"))throw Error('Pinned dimensions did not update');
     await checkLayout(true);
     await js("document.querySelector('[data-edit-dimensions]').click()");
-    if(!await js("!!document.activeElement.closest('.parameter-grid')"))throw Error('Size shortcut failed');
+    if(!await js("document.activeElement.matches('[data-field=resolution]')"))throw Error('Size shortcut failed');
     await js("document.querySelector('.generation-editor').scrollTop=0;document.querySelector('.generation-preview').scrollTop=0");
     await new Promise(r=>setTimeout(r,250));
     fs.writeFileSync(path.join(directory,'video-wide.png'),(await win.webContents.capturePage()).toPNG());
@@ -85,7 +91,7 @@ app.whenReady().then(async()=>{
     await checkLayout(false);
     const narrowProject=await js('directorStudio.currentProject()');if(narrowProject.body.canvas.cards[0].w!==480)throw Error('Compact width did not persist in draft');
     await js('directorStudio.save()');await js(`directorStudio.openProject('${project.block_id}')`);await checkLayout(false);
-    await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");
+    await claimCard();
     await js("document.querySelector('[data-card-layout]').click();document.querySelector('#fit-cards').click()");await checkLayout(true);
     // Exercise a minimum-sized card through the saved project, not CSS-only mocks.
     await js("(()=>{const c=directorStudio.currentProject().body.canvas.cards[0];c.w=380;c.h=520;directorStudio.changed();})()");await js('directorStudio.save()');await js(`directorStudio.openProject('${project.block_id}')`);await js("document.querySelector('#fit-cards').click()");await checkLayout(false);
