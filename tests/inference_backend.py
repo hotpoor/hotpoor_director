@@ -211,6 +211,7 @@ inference.api=fake_api
 management.api=fake_api
 inference.download=fake_download
 inference.InferenceManager.poll_intervals = dict.fromkeys(inference.InferenceManager.poll_intervals, .05)
+inference.VIDEO_CDN_WAIT_SECONDS = .1
 # Cloud-storage smoke tests exercise real signing; external object services are simulated.
 from backend import cloud_storage
 from types import SimpleNamespace

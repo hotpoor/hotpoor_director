@@ -764,6 +764,41 @@ def test_cloud_storage_outputs_never_fall_back_to_disk(tmp_path,cloud_mode):
     assert [p['remote_status'] for p in pool.patches if 'remote_status' in p]==['reading_output','uploading_output','verifying_output']
 
 
+@pytest.mark.parametrize('elapsed_seconds', [12, 45])
+def test_video_waits_for_cdn_from_first_receipt_even_after_restart(tmp_path, elapsed_seconds):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    links = ['https://cdn.example/first.mp4', 'https://cdn.example/second.mp4']
+    response = {'task': {'status': 'completed', 'outputs': links}}
+    body = job(output_storage='cloud', remote_task_id='already-billed')
+    pool = Pool({'a': {'body': body}})
+    manager = InferenceManager(config, pool)
+    with patch('backend.inference.api', AsyncMock(return_value=response)) as request, \
+         patch('backend.inference.time.time_ns', return_value=1_000_000_000) as now, \
+         patch('backend.inference.asyncio.sleep', AsyncMock(side_effect=asyncio.CancelledError)) as wait, \
+         patch.object(InferenceManager, 'store_outputs', AsyncMock(return_value=[{'remote_url': u} for u in links])) as store:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(manager.run('a', dict(body), None))
+        wait.assert_awaited_once_with(30)
+        store.assert_not_awaited()
+        assert body['status'] == 'running' and body['remote_status'] == 'waiting_for_cdn'
+        assert body['source_outputs'] == body['pending_outputs'] == links
+        assert body['source_received_at'] == 1000 and not body.get('transfer_attempts')
+        assert body['progress'] == {'phase': 'saving', 'transfer_at': 31000}
+
+        now.return_value += elapsed_seconds * 1_000_000_000
+        wait.reset_mock(side_effect=True)
+        asyncio.run(InferenceManager(config, pool).run('a', copy.deepcopy(body), None))
+        if elapsed_seconds < 30:
+            wait.assert_awaited_once_with(30 - elapsed_seconds)
+        else:
+            wait.assert_not_awaited()
+        request.assert_awaited_once()
+        store.assert_awaited_once()
+        assert store.await_args.args[2] == links
+        assert body['status'] == 'completed' and body['transfer_attempts'] == 1
+
+
 def test_transfer_failure_retries_save_without_resubmitting_generation(tmp_path):
     config={'data_dir':tmp_path};save_key(config,KEY)
     body=job(output_storage='cloud',storage_profile_id='p',remote_task_id='known')
@@ -903,8 +938,9 @@ def test_qiniu_fetch_timeout_keeps_source_and_restart_only_retries_cloud_fetch(t
          patch('backend.cloud_storage.store_generated',AsyncMock(side_effect=AssertionError('backend must not upload'))) as upload, \
          patch.object(storage,'qiniu_manager',return_value=qiniu), \
          patch.object(storage,'verify_object'),patch.object(storage,'verify_public',AsyncMock(return_value=None)), \
-         patch('backend.inference.asyncio.sleep',AsyncMock(side_effect=asyncio.CancelledError)):
+         patch('backend.inference.asyncio.sleep',AsyncMock(side_effect=[None, asyncio.CancelledError])) as wait:
         with pytest.raises(asyncio.CancelledError):asyncio.run(manager.run('a',body,None))
+        assert wait.await_count == 2 and wait.await_args.args == (5,)
         saved=copy.deepcopy(pool.rows['a']['body'])
         assert saved['pending_outputs']==[url] and saved['status']=='running'
         assert saved['failure']['stage']=='fetching_output'
@@ -941,8 +977,9 @@ def test_provider_result_links_are_persisted_before_transfer_and_survive_failure
         assert pool.rows['a']['body']['source_outputs']==[url]
         assert pool.rows['a']['body'].get('outputs',[])==[]
         raise ValueError('transfer unavailable')
-    with patch.object(manager,'store_outputs',blocked), patch('backend.inference.asyncio.sleep', AsyncMock()):
+    with patch.object(manager,'store_outputs',blocked), patch('backend.inference.asyncio.sleep', AsyncMock()) as wait:
         asyncio.run(manager.complete('a',body,[{'url':url},{'b64_json':'not-a-url'},{'url':'javascript:bad'}],{}))
+    assert [call.args[0] for call in wait.await_args_list] == [5, 5]
     assert body['status'] == body['transfer_status'] == 'failed'
     assert body['transfer_attempts'] == 3 and 'transfer unavailable' not in body['error']
     assert pool.rows['a']['body']['source_outputs']==[url]
@@ -1000,6 +1037,7 @@ def test_deleted_storage_profile_fails_video_transfer_without_retry(tmp_path):
     response = {'task': {'status': 'completed', 'outputs': [url]}}
     with patch('backend.inference.api', AsyncMock(return_value=response)) as request, \
          patch('backend.inference.download_memory', AsyncMock()) as download, \
+         patch('backend.inference.VIDEO_CDN_WAIT_SECONDS', 0), \
          patch('backend.inference.asyncio.sleep', AsyncMock(side_effect=AssertionError('unexpected retry'))) as sleep:
         asyncio.run(manager.run('a', body, None))
 

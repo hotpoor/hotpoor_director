@@ -52,6 +52,28 @@ function transferUI(row=videoJob()){
  vm.runInContext(chunk('publicMediaUrl(','outputUrl(')+chunk('mediaSource(','jobMedia('),context);
  return {context,project,button,message,requests,updates,row};
 }
+test('CDN wait shows the original video and a countdown without offering a manual retry',()=>{
+ const {context:ui,row}=transferUI(videoJob({status:'running',transfer_status:null,remote_status:'waiting_for_cdn',
+   progress:{phase:'saving',transfer_at:1700000030000}}));
+ assert.equal(ui.transferLabel(row.body),'等待转存');
+ const html=ui.pendingOutputSources(row);
+ assert.match(html,/视频已生成，等待转存/);
+ assert.match(html,/30 秒/);
+ assert.match(html,/打开 \/ 下载/);
+ assert.doesNotMatch(html,/再存一次|重新转存中|转存失败/);
+ const clock={dataset:{transferAt:'1700000030000'}};
+ ui.document.querySelectorAll=()=>[clock];
+ ui.elapsedTicker=1;
+ ui.Date={now:()=>1700000012200};
+ vm.runInContext(source.slice(source.indexOf('  function updateElapsedClocks('),source.indexOf('  let draftExpiryTimer')),ui);
+ ui.updateElapsedClocks();
+ assert.equal(clock.textContent,'18 秒后自动转存');
+ ui.Date.now=()=>1700000030200;
+ ui.updateElapsedClocks();
+ assert.equal(clock.textContent,'准备转存…');
+ row.body.remote_status='reading_output';
+ assert.equal(ui.transferLabel(row.body),'');
+});
 test('a failed video transfer exposes the cause, manual download and retry without regenerating',()=>{
  const {context:ui,project,row}=transferUI(videoJob({error:'<img onerror="unsafe"> 链接失效'}));
  for(const role of ['owner','admin','editor']){

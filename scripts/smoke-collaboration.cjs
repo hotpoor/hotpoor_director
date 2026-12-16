@@ -21,14 +21,23 @@ app.whenReady().then(async()=>{
     await js(`(async()=>{await testApi('/api/setup',{login:'sync-demo',password:'sync-demo-password-123'});await testApi('/api/login',{login:'sync-demo',password:'sync-demo-password-123'});await directorStudio.enter(await testApi('/api/me'));const p=await testApi('/api/projects',{title:'雨夜来信 · 双端协作',subtitle:'保留每一次创作选择'});await directorStudio.openProject(p.block_id);})();`);
     const projectId=await js('directorStudio.currentProject().block_id');
     if(new URL(win.webContents.getURL()).searchParams.get('project')!==projectId)throw Error('Open project is missing from the page URL');
-    await js(`Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{window.copiedProjectId=value;}}});document.querySelector('#copy-project-id').click()`);
+    await js(`Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{window.copiedProjectId=value;}}});document.querySelector('#project-menu-button').click()`);
+    await wait("document.querySelector('#project-menu:popover-open #copy-project-id')?.offsetWidth > 0");
+    await js("document.querySelector('#copy-project-id').click()");
+    if(await js("!!document.querySelector('.canvas-menu:popover-open')"))throw Error('Project menu did not close');
     await wait(`window.copiedProjectId===${JSON.stringify(projectId)}`);
     await js("document.querySelector('#back-dashboard').click()");
     await wait("!document.querySelector('#dashboard').hidden && !new URL(location.href).searchParams.has('project')");
     await win.loadURL(origin+'/?project='+projectId+'&panel=studio');
     await wait(`directorStudio.currentProject()?.block_id===${JSON.stringify(projectId)} && !document.querySelector('#editor').hidden`);
     if(new URL(win.webContents.getURL()).searchParams.get('panel')!=='studio')throw Error('Opening the project removed another query parameter');
-    await js("document.querySelector('#add-image').click();document.querySelector('#add-video').click();directorStudio.save();");
+    for(const type of ['image','video']){
+      await js("document.querySelector('#generation-menu-button').click()");
+      await wait(`document.querySelector('#generation-menu:popover-open #add-${type}')?.offsetWidth > 0`);
+      await js(`document.querySelector('#add-${type}').click()`);
+      if(!await js(`!document.querySelector('.canvas-menu:popover-open') && directorStudio.currentProject().body.canvas.cards.at(-1).type==='${type}'`))throw Error('Generation menu failed: '+type);
+    }
+    await js("directorStudio.save()");
     await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
     await js(`
       window.directorCloud=true;
@@ -151,7 +160,7 @@ app.whenReady().then(async()=>{
     await js("document.querySelector('#collaboration-report').elements.period.value='30d';document.querySelector('#collaboration-report').requestSubmit()");
     await wait("document.querySelector('#collaboration-report-result').textContent.includes('4.25')");
     await js("document.querySelector('#collaboration-close').click();memberRole='viewer';directorStudio.currentProject().permission={role:'viewer',can_generate:false};window.dispatchEvent(new Event('director-project-opened'));");
-    if(!await js("document.querySelector('#add-image').disabled && document.querySelector('#edit-project').disabled && document.querySelector('#project-cost-query').hidden"))throw Error('Viewer controls not restricted');
+    if(!await js("document.querySelector('#generation-menu-button').disabled && document.querySelector('#add-image').disabled && document.querySelector('#add-video').disabled && document.querySelector('#edit-project').disabled && document.querySelector('#project-cost-query').hidden"))throw Error('Viewer controls not restricted');
     await js("document.querySelector('#share-project').click()");await wait("document.querySelector('#collaboration-role').textContent.includes('只读')");
     if(!await js("document.querySelector('#collaboration-report').hidden && document.querySelector('#collaboration-manage').hidden"))throw Error('Viewer can see collaboration controls');
     console.log('Project URL, ID copy, canvas resource bindings, editor cost shortcuts, member permissions and share links passed. Screenshot: '+path.join(directory,'collaboration.png'));

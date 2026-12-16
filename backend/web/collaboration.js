@@ -231,8 +231,8 @@
       }catch(error){if(dialog.open&&window.directorStudio.currentProject()===project)output.textContent=error.message;}
     });
   };
-  const button=text('button','分享与成员');button.className='quiet';button.id='share-project';button.hidden=true;$('#edit-project').after(button);let projectId;
-  const fees=text('button','费用查询');fees.type='button';fees.className='quiet';fees.id='project-cost-query';fees.hidden=true;button.after(fees);
+  const button=$('#share-project'),fees=$('#project-cost-query');
+  let projectId;
   const mayQueryFees=project=>Boolean(window.directorCloud&&!window.directorPublicShare&&project&&
     ['owner','admin','editor'].includes(project.permission?.role||'owner'));
   function showDialog(view){
@@ -319,7 +319,7 @@
   function permissions(){if(!window.directorCloud)return;button.hidden=!!window.directorPublicShare;const project=window.directorStudio.currentProject(),p=project?.permission;const edit=!p||['owner','editor','admin'].includes(p.role),comment=edit||p?.role==='commenter',generate=edit&&(!p||p.can_generate);
     fees.hidden=!mayQueryFees(project);
     $('#studio').classList.toggle('project-readonly',!edit);
-    for(const id of ['edit-project','add-assets','add-image','add-video','add-chat'])$('#'+id).disabled=!edit;
+    for(const id of ['edit-project','add-assets','generation-menu-button','add-image','add-video','add-chat'])$('#'+id).disabled=!edit;
     document.querySelectorAll('.generation-card input,.generation-card select,.generation-card textarea,.remove-card,.chat-save-settings').forEach(e=>{if(!edit)e.disabled=true;});
     document.querySelectorAll('.generate').forEach(e=>{if(!generate)e.disabled=true;});
     document.querySelectorAll('.query-cost').forEach(e=>{e.hidden=!edit;});

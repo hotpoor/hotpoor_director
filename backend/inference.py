@@ -679,6 +679,7 @@ def remote_progress(task):
     return result
 
 
+VIDEO_CDN_WAIT_SECONDS = 30
 CLOUD_TRANSFER_SECONDS = 30 * 60
 CLOUD_TRANSFER_ATTEMPT_SECONDS = 10 * 60
 CLOUD_TRANSFER_ATTEMPTS = 3
@@ -913,6 +914,14 @@ class InferenceManager:
         attempts = 0 if manual else body.get('transfer_attempts', 0)
         limit = 1 if manual else CLOUD_TRANSFER_ATTEMPTS
         failure = body.get('failure')
+        # A provider can publish the URL before its CDN serves the video. Use the
+        # persisted receipt time so a restart waits only the remaining interval.
+        if not manual and not attempts and body['type'] == 'video' and sources:
+            transfer_at = received_at + VIDEO_CDN_WAIT_SECONDS * 1000
+            if transfer_at > time.time_ns() // 1_000_000:
+                await self.update(job_id, remote_status='waiting_for_cdn', error=None,
+                                  progress={'phase': 'saving', 'transfer_at': transfer_at})
+                await asyncio.sleep(max(0, transfer_at - time.time_ns() // 1_000_000) / 1000)
         while attempts < limit:
             remaining = (deadline - time.time_ns() // 1_000_000) / 1000
             if remaining <= 0:
@@ -1095,7 +1104,7 @@ class InferenceManager:
                             body['pending_outputs'] = [o.get('url') if isinstance(o,dict) else o for o in task['outputs']]
                             body['pending_usage'] = task.get('usage') or task.get('metadata',{}).get('usage')
                             await self.update(job_id, pending_outputs=body['pending_outputs'], pending_usage=body['pending_usage'])
-                        await self.update(job_id,status='running',remote_status='downloading')
+                        await self.update(job_id, status='running')
                         await self.complete(job_id,body,task.get('outputs'),task.get('usage') or task.get('metadata',{}).get('usage'))
                         return
                     await self.update(job_id,status='queued' if status in ('pending','preparing') else 'running',remote_status=status,error=None,progress=remote_progress(task))

@@ -64,6 +64,7 @@ app.whenReady().then(async()=>{
     await js("directorStudio.save()");
     const project=await js("directorStudio.currentProject()");
     await js(`(()=>{const original=window.fetch;window.albumFixtures=Array.from({length:30},(_,i)=>({block_id:(i+100).toString(16).padStart(32,'0'),createtime:1700000000000+i*1000,body:{kind:'generation',provider:'service-inference',card_id:i===0?'d'.repeat(32):directorStudio.currentProject().body.canvas.cards[0].id,type:i===1?'video':'image',model:'fixture-model',status:i===2?'failed':'completed',submitted_at:1700000000000,params:{prompt:i===0?'相册专用提示词 <img src=x onerror=alert(1)>':'第 '+i+' 次创作',size:'1K'},refs:[],outputs:i===2?[]:Array.from({length:i===0?2:1},()=>({remote_url:'https://cdn.example.com/result.png'})),source_received_at:1700000001000,source_outputs:['https://cdn.example.com/provider.png'],generation_timeline:[{stage:'source_received',at:1700000001000},{stage:'archived',at:1700000002250}],usage:{tokens:null},elapsed_ms:2250,error:i===2?'模拟失败':null}}));window.fetch=async(...args)=>{const response=await original(...args);if(String(args[0]).endsWith('/history')&&response.ok){const data=await response.json();data.history=structuredClone(albumFixtures);return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});}return response;};})()`);
+    if(!await js("document.querySelector('.canvas-toolbar > #open-project-album')?.offsetWidth > 0"))throw Error('Album must stay visible outside the Project menu');
     await js("document.querySelector('#open-project-album').click()");
     await wait("document.querySelectorAll('.album-record').length===24");
     if(!await js("document.querySelector('.album-summary').textContent.includes('30 / 30')"))throw Error('Project album totals missing');
@@ -93,6 +94,13 @@ app.whenReady().then(async()=>{
     await new Promise(r=>setTimeout(r,200));
     if(!await js("document.querySelector('#project-album').scrollWidth<=document.querySelector('#project-album').clientWidth+2"))throw Error('Mobile album horizontal overflow');
     fs.writeFileSync(path.join(directory,'project-album-mobile.png'),(await win.webContents.capturePage()).toPNG());
+    await js(`(()=>{
+      Object.assign(albumFixtures[0].body,{type:'video',outputs:[],status:'running',remote_status:'waiting_for_cdn',
+        source_outputs:['https://cdn.example.com/provider.mp4'],progress:{phase:'saving',transfer_at:Date.now()+30000}});
+      document.querySelector('.album-refresh').click();
+    })()`);
+    await wait("document.querySelector('.album-badge')?.textContent==='等待转存'");
+    if(!await js("document.querySelector('.album-record .transfer-notice')?.textContent.includes('30 秒') && !document.querySelector('.album-record [data-retry-transfer]')"))throw Error('Album CDN wait incorrectly shown as a failed transfer');
     await js("document.querySelector('.album-close').click()");
     if(!await js("!document.querySelector('#project-album').open"))throw Error('Album close failed');
     console.log('Project album UI passed: pagination, status/type/search filters, multi-output images, video, list/grid, removed-card history, links, timestamps, escaping and enlarged image preview. Artifacts:',directory);

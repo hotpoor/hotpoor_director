@@ -46,7 +46,7 @@ with av.open(sys.argv[1],'w') as c:
         await js("document.querySelector('#tl-add').click()");
         await wait(`directorTimeline.data().clips.length===${count}`);
       }
-      await js("document.querySelector('#copy-project-id').focus()");
+      await js("document.querySelector('#project-menu-button').focus()");
       await wait("!directorEditing.held().includes('timeline:main')");
       const debuggerClient=win.webContents.debugger;
       debuggerClient.attach('1.3');
@@ -63,7 +63,7 @@ with av.open(sys.argv[1],'w') as c:
       await js("document.querySelector('#tl-start').focus()");
       await press(2,4); // Ctrl while the editing input is focused.
       if(!await js("directorTimeline.data().clips.length===3"))throw Error('Shortcut consumed a text-field key');
-      await js("document.querySelector('#copy-project-id').focus()");
+      await js("document.querySelector('#project-menu-button').focus()");
       await wait("!directorEditing.held().includes('timeline:main')");
       await press(2,8); // Ctrl
       await wait("directorTimeline.data().clips.map(c=>c.start).join(',')==='0,2,6,8'");
@@ -131,13 +131,26 @@ with av.open(sys.argv[1],'w') as c:
       return;
     }
     async function rename(value){
+      await js("document.querySelector('.rename-card').focus()");
+      await wait("directorEditing.claim('card:'+document.querySelector('.rename-card').closest('[data-card]').dataset.card)");
       await js("document.querySelector('.rename-card').click()");
       await wait("!!document.querySelector('.director-message-dialog[open]')");
       await js(`document.querySelector('.director-message-dialog input').value=${JSON.stringify(value)};document.querySelector('.director-message-dialog form').requestSubmit()`);
       await wait("!document.querySelector('.director-message-dialog')");
     }
+    async function claimTimeline(selector='#timeline-panel'){
+      const panel=`document.querySelector(${JSON.stringify(selector)}).closest('.timeline-panel')`;
+      await js(`${panel}.querySelector('[data-tl=scroll]').focus({preventScroll:true})`);
+      await wait(`directorEditing.claim(${panel}.dataset.editResource)`);
+    }
+    async function duplicateTimeline(){
+      await claimTimeline();
+      await js("[...document.querySelectorAll('#timeline-panel button')].find(b=>b.textContent==='复制时间轴').click()");
+    }
     await rename('镜头 01 · 清晨');
-    await js("document.querySelector('#toggle-timeline').click();document.querySelector('#tl-add').click()");
+    await js("document.querySelector('#toggle-timeline').click()");
+    await claimTimeline();
+    await js("document.querySelector('#tl-add').click()");
     await wait("directorTimeline.data().clips.length===1");
     await js("document.querySelector('#tl-add').click()");
     await wait("directorTimeline.data().clips.length===2");
@@ -147,6 +160,7 @@ with av.open(sys.argv[1],'w') as c:
     if(!await js("[...document.querySelectorAll('.tl-clip b')].every(b=>b.textContent.includes('城市苏醒')) && document.querySelector('#tl-source').textContent.includes('城市苏醒')"))throw Error('Rename did not update existing clips');
     // Real Electron pointer drag: move second clip from 6 to 4 seconds, overlapping the first.
     const dragItem=async(selector,delta)=>{
+      await claimTimeline(selector);
       const p=await js(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:Math.round(r.left+Math.min(r.width/2,60)),y:Math.round(r.top+r.height/2)};})()`);
       win.webContents.sendInputEvent({type:'mouseMove',x:p.x,y:p.y});win.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,x:p.x,y:p.y});
       win.webContents.sendInputEvent({type:'mouseMove',x:p.x+delta,y:p.y});win.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,x:p.x+delta,y:p.y});
@@ -172,6 +186,7 @@ with av.open(sys.argv[1],'w') as c:
     await js("document.querySelector('#tl-title').value='采访开场';document.querySelector('#tl-title').dispatchEvent(new Event('change'))");
     await rename('镜头 01 · 正式名称');
     if(!await js("[...document.querySelectorAll('.tl-clip b')].some(b=>b.textContent==='采访开场') && document.querySelector('.tl-source-detail').textContent.includes('正式名称') && document.querySelector('.tl-source-detail').textContent.includes('原片')"))throw Error('Clip alias/source range failed');
+    await claimTimeline();
     await js("directorTimeline.seek(4.5);document.querySelector('#tl-set-start').click();directorStudio.save()");
     await js("directorStudio.openProject(directorStudio.currentProject().block_id)");
     if(!await js("directorStudio.currentProject().body.canvas.cards[0].title==='镜头 01 · 正式名称' && directorTimeline.data().clips.some(c=>c.title==='采访开场') && directorTimeline.data().clips.length===2 && directorTimeline.data().start===4.5 && directorTimeline.data().subtitles[0].text==='城市醒来，故事开始。'"))throw Error('Reload lost timeline');
@@ -181,7 +196,7 @@ with av.open(sys.argv[1],'w') as c:
     if(!await js("Number(document.querySelector('#tl-time').textContent.split(' ')[0])>6.3 && !document.querySelector('#tl-video').hidden && document.querySelector('#tl-captions').textContent.includes('城市醒来')"))throw Error('Preview playback failed');
     // Intersections occupy separate rows, and retain a stem to the base lane.
     if(!await js("(()=>{const a=[...document.querySelectorAll('#tl-clips .tl-clip')].map(e=>e.getBoundingClientRect());return a[0].top!==a[1].top&&!!document.querySelector('.tl-overlap-stem');})()"))throw Error('Overlap rows missing');
-    await js("[...document.querySelectorAll('#timeline-panel button')].find(b=>b.textContent==='复制时间轴').click()");
+    await duplicateTimeline();
     await wait("directorTimeline.instances.size===2");
     await js("window.secondClipId=[...directorTimeline.instances.values()][1].data().clips[0].id;window.secondStart=[...directorTimeline.instances.values()][1].data().clips[0].start;window.firstBefore=JSON.stringify(directorTimeline.data());");
     await dragItem('#tl-sequences .timeline-panel:nth-child(2) .tl-clip',60);
@@ -205,14 +220,18 @@ with av.open(sys.argv[1],'w') as c:
     if(!await js("(()=>{const a=[...directorTimeline.instances.values()];return a.every(i=>!i.playing())&&a[0].video.muted&&!a[1].video.muted;})()"))throw Error('Audio routing or sync pause failed');
     await js("document.querySelector('#tl-pin-audio').value='none';document.querySelector('#tl-pin-audio').dispatchEvent(new Event('change'));document.querySelector('#tl-sync-all').checked=false;document.querySelector('#tl-sync-all').dispatchEvent(new Event('change'));[...directorTimeline.instances.values()][1].play()");
     if(!await js("(()=>{const a=[...directorTimeline.instances.values()];return !a[0].playing()&&a[1].playing()&&a.every(i=>i.video.muted);})()"))throw Error('Independent playback/mute failed');
-    await js("[...directorTimeline.instances.values()][1].stop();[...document.querySelectorAll('#timeline-panel button')].find(b=>b.textContent==='复制时间轴').click();document.querySelector('#tl-pin-rows').value='1';document.querySelector('#tl-pin-rows').dispatchEvent(new Event('change'));document.querySelector('#tl-pin-cols').value='3';document.querySelector('#tl-pin-cols').dispatchEvent(new Event('change'))");
+    await js("[...directorTimeline.instances.values()][1].stop()");
+    await duplicateTimeline();
+    await js("document.querySelector('#tl-pin-rows').value='1';document.querySelector('#tl-pin-rows').dispatchEvent(new Event('change'));document.querySelector('#tl-pin-cols').value='3';document.querySelector('#tl-pin-cols').dispatchEvent(new Event('change'))");
     if(!await js("document.querySelectorAll('#tl-pin-grid video').length===3"))throw Error('Three-up view failed');
-    await js("[...document.querySelectorAll('#timeline-panel button')].find(b=>b.textContent==='复制时间轴').click();document.querySelector('#tl-pin-rows').value='2';document.querySelector('#tl-pin-rows').dispatchEvent(new Event('change'));document.querySelector('#tl-pin-cols').value='2';document.querySelector('#tl-pin-cols').dispatchEvent(new Event('change'));directorStudio.save()");
+    await duplicateTimeline();
+    await js("document.querySelector('#tl-pin-rows').value='2';document.querySelector('#tl-pin-rows').dispatchEvent(new Event('change'));document.querySelector('#tl-pin-cols').value='2';document.querySelector('#tl-pin-cols').dispatchEvent(new Event('change'));directorStudio.save()");
     if(!await js("document.querySelectorAll('#tl-pin-grid video').length===4"))throw Error('Quad view failed');
     await js("document.querySelector('#tl-pin-cols').value='3';document.querySelector('#tl-pin-cols').dispatchEvent(new Event('change'))");
     if(!await js("document.querySelector('#tl-pin-grid').style.gridTemplateColumns==='repeat(3, minmax(0px, 1fr))' && document.querySelector('#tl-pin-grid').style.gridTemplateRows==='repeat(2, minmax(0px, 1fr))' && document.querySelectorAll('#tl-pin-grid video').length===4"))throw Error('Custom 2 by 3 grid failed');
-    await js("[...document.querySelectorAll('#timeline-panel button')].find(b=>b.textContent==='复制时间轴').click()");
+    await duplicateTimeline();
     if(!await js("document.querySelectorAll('#tl-pin-grid video').length===5"))throw Error('PIN still limited to four streams');
+    await claimTimeline('#'+await js("[...directorTimeline.instances.values()][4].panel.id"));
     await js("[...document.querySelectorAll([...directorTimeline.instances.values()][4].panel.id?('#'+[...directorTimeline.instances.values()][4].panel.id+' button'):'')].find(b=>b.textContent==='删除时间轴').click()");
     await wait("!!document.querySelector('.director-message-dialog[open]')");
     await js("document.querySelector('.director-message-dialog [data-accept]').click()");

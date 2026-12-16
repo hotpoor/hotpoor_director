@@ -40,12 +40,47 @@
     else url.searchParams.delete('project');
     if (url.href !== location.href) history.replaceState(history.state, '', url);
   }
-  const copyProjectId = document.createElement('button');
-  copyProjectId.type = 'button';
-  copyProjectId.id = 'copy-project-id';
-  copyProjectId.className = 'quiet';
-  copyProjectId.textContent = '复制项目 ID';
-  $('.canvas-title').after(copyProjectId);
+  for (const trigger of document.querySelectorAll('.canvas-toolbar [popovertarget]')) {
+    const menu = trigger.popoverTargetElement;
+    if (!menu) continue;
+    const items = () => [...menu.querySelectorAll('button:not([hidden]):enabled')];
+    const close = () => menu.hidePopover();
+    menu.addEventListener('beforetoggle', event => {
+      const open = event.newState === 'open';
+      trigger.setAttribute('aria-expanded', String(open));
+      if (!open) return;
+      const rect = trigger.getBoundingClientRect();
+      menu.style.setProperty('--menu-x', rect.left + 'px');
+      menu.style.setProperty('--menu-y', rect.bottom + 5 + 'px');
+    });
+    // Dismiss before a menu action opens a dialog, so focus returns to its trigger.
+    menu.addEventListener('click', event => {
+      if (event.target.closest('button:enabled')) close();
+    }, true);
+    trigger.addEventListener('keydown', event => {
+      if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
+      event.preventDefault();
+      if (!menu.matches(':popover-open')) trigger.click();
+      items().at(event.key === 'ArrowUp' ? -1 : 0)?.focus();
+    });
+    menu.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Tab' || event.key === 'Escape') {
+        close();
+        return;
+      }
+      const choices = items(), index = choices.indexOf(document.activeElement);
+      if (index < 0) return;
+      const next = {ArrowDown:(index + 1) % choices.length, ArrowUp:index - 1, Home:0, End:-1};
+      if (Object.hasOwn(next, event.key)) {
+        event.preventDefault();
+        choices.at(next[event.key]).focus();
+      }
+    });
+    window.addEventListener('resize', close);
+    window.addEventListener('director-project-closed', close);
+  }
+  const copyProjectId = $('#copy-project-id');
   copyProjectId.onclick = async () => {
     const id = state.project?.block_id;
     if (!id) return;
@@ -716,6 +751,7 @@
     if(body?.provider!=='service-inference'||body.type!=='video'||body.outputs?.length)return '';
     if(body.status==='failed'&&body.transfer_status==='failed')return '转存失败';
     if(body.status==='running'&&body.transfer_status==='retrying')return '重新转存中';
+    if(body.status==='running'&&body.remote_status==='waiting_for_cdn'&&!body.error)return '等待转存';
     return '';
   }
   function transferSources(body){
@@ -734,10 +770,12 @@
     if(!label)return '';
     const urls=transferSources(b).filter(Boolean),retry=canRetryTransfer(row),busy=transferRequests.has(row.block_id);
     const failed=b.transfer_status==='failed';
-    const message=b.error||(failed?'自动转存已停止。':'正在将原视频保存到云存储。');
+    const waiting=b.remote_status==='waiting_for_cdn'&&!failed;
+    const message=waiting?'视频生成后会预留 30 秒让 CDN 同步，随后自动转存到云存储。'
+      : b.error||(failed?'自动转存已停止。':'正在将原视频保存到云存储。');
     const links=urls.map((url,index)=>showAddress?mediaSource(url,`结果 ${index+1} · 打开 / 下载`):
       `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">手动下载结果 ${index+1}</a>`).join('');
-    return `<section class="transfer-notice" data-state="${failed?'failed':'retrying'}">
+    return `<section class="transfer-notice" data-state="${waiting?'waiting':failed?'failed':'retrying'}">
       <strong>视频已生成，${label}</strong><p>${esc(message)}</p>
       ${retry?`<div class="transfer-actions"><button type="button" data-retry-transfer="${esc(row.block_id)}" ${busy?'disabled':''}>${busy?'提交中…':'再存一次'}</button><span>只重试转存到原云存储，不会重新生成。</span></div><p role="status" class="transfer-message"></p>`:''}
       ${urls.length?`<p>原始链接可能过期，请及时下载。${b.source_received_at?' 收到时间：'+esc(date(b.source_received_at)):''}</p>${links}`:''}
@@ -819,7 +857,12 @@
   function elapsedText(start){return formatDuration(Date.now()-start);}
   function updateElapsedClocks(){
     const clocks=state.project?[...document.querySelectorAll('.generation-elapsed')]:[];
-    for(const clock of clocks)clock.textContent='已等待 '+elapsedText(Number(clock.dataset.started));
+    for(const clock of clocks){
+      if(clock.dataset.transferAt){
+        const seconds=Math.ceil((Number(clock.dataset.transferAt)-Date.now())/1000);
+        clock.textContent=seconds>0 ? seconds+' 秒后自动转存' : '准备转存…';
+      }else clock.textContent='已等待 '+elapsedText(Number(clock.dataset.started));
+    }
     if(clocks.length&&!elapsedTicker)elapsedTicker=setInterval(updateElapsedClocks,1000);
     if(!clocks.length&&elapsedTicker){clearInterval(elapsedTicker);elapsedTicker=null;}
   }
@@ -863,6 +906,7 @@
     const p=body.progress || {}, destination=body.output_storage==='cloud'?'云存储':'本机';
     if(body.error)return body.error;
     const phases={preparing:'云端正在准备参考素材',pending:'云端排队中',processing:'云端生成中',
+      waiting_for_cdn:'视频已生成，正在等待 CDN 同步',
       downloading:'正在保存生成结果到'+destination,reading_output:'正在读取生成结果，准备转存云存储',
       fetching_output:'云存储正在直接抓取生成视频',uploading_output:'正在上传生成结果到云存储',verifying_output:'正在校验云存储结果'};
     let text=phases[body.remote_status] || (body.status==='submitting'?'正在提交到云端':'等待云端返回结果');
@@ -931,7 +975,11 @@
     const retrying=active?.body.transfer_status==='retrying';
     const started=active&&Number((retrying&&active.body.transfer_started_at)||active.body.submitted_at||active.createtime);
     const jobLabel=body=>transferLabel(body)||labels[body.status]||body.status;
-    const progress = active ? `<div class="generation-progress"><div class="generation-status"><span title="${esc(phase)}">${esc(phase)}</span><span class="generation-elapsed" data-started="${started}" title="${retrying?'从本次重新转存开始累计':'从任务提交开始累计，包含排队、加载和生成时间'}">已等待 ${elapsedText(started)}</span>${stopButton(active)}</div><progress max="100" ${determinate?`value="${percent}"`:''} aria-label="${esc(phase)}"></progress>${activeRows.length>1?`<details class="generation-queue"><summary>本卡片还有 ${activeRows.length-1} 个任务</summary><div>${activeRows.filter(h=>h!==active).map(h=>`<div><span>${esc(jobLabel(h.body))} · ${h.block_id.slice(0,6)}</span>${stopButton(h)}</div>`).join('')}</div></details>`:''}</div>` : '';
+    const transferAt=active?.body.remote_status==='waiting_for_cdn'&&!active.body.error&&p?.transfer_at;
+    const clock=active && (Number.isFinite(transferAt)
+      ? `<span class="generation-elapsed" data-transfer-at="${transferAt}"></span>`
+      : `<span class="generation-elapsed" data-started="${started}" title="${retrying?'从本次重新转存开始累计':'从任务提交开始累计，包含排队、加载和生成时间'}">已等待 ${elapsedText(started)}</span>`);
+    const progress = active ? `<div class="generation-progress"><div class="generation-status"><span title="${esc(phase)}">${esc(phase)}</span>${clock}${stopButton(active)}</div><progress max="100" ${determinate?`value="${percent}"`:''} aria-label="${esc(phase)}"></progress>${activeRows.length>1?`<details class="generation-queue"><summary>本卡片还有 ${activeRows.length-1} 个任务</summary><div>${activeRows.filter(h=>h!==active).map(h=>`<div><span>${esc(jobLabel(h.body))} · ${h.block_id.slice(0,6)}</span>${stopButton(h)}</div>`).join('')}</div></details>`:''}</div>` : '';
     const progressEl=el.closest('[data-card]').querySelector('.card-progress');
     const queueOpen=progressEl.querySelector('.generation-queue')?.open;
     progressEl.innerHTML=progress;
@@ -2230,7 +2278,7 @@
       const card={id:uid(),type:'asset',mode:'media',asset_id:asset.id,name:asset.name,mime:asset.mime,size:asset.size,x:cards().length?Math.max(...cards().map(c=>c.x+c.w))+80:40,y:40,w:420,h:240};
       cards().push(card);const el=document.createElement('article');el.className='generation-card';el.dataset.card=card.id;$('#canvas-world').append(el);renderCard(card);changed();$('#canvas-empty').hidden=true;await save();
     },
-    transferNotice, retryTransfer,
+    transferLabel, transferNotice, retryTransfer,
     changed, describeMedia, cardName, materials:()=>state.project ? commentMaterials() : [],
     save, openProject, refreshProject, receiveJobHistory, busy:()=>!!(drag||wireDrag||boxImport||uploading||importing||window.directorComments?.busy()||[...(window.directorTimeline?.instances.values()||[])].some(i=>i.busy())), dirty:()=>state.version!==state.saved, currentProject:()=>state.project,
     async refreshModels(){const project=state.project;const data=await request(modelPath(project));if(state.project!==project)return;applyModels(data);if(data.model_error)tell(data.model_error);if(project){renderCanvas();refreshGenerationChatModels();refreshPreferredMedia();await canvasDialogue.refreshModels();}},
