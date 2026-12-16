@@ -395,7 +395,7 @@ def workspace_routes():
     from backend.management import ManagementSettingsHandler, ManagementTestHandler, ManagementReportHandler
     from backend.comments import CreateChatHandler, ChatHandler, ChatMessagesHandler, ChatMaterialsHandler
     from backend.comfy_settings import ComfySettingsHandler, ComfyTestHandler
-    from backend.inference import InferenceSettingsHandler, InferenceTestHandler, InferenceCostHandler, InferenceCostImportHandler
+    from backend.inference import InferenceSettingsHandler, InferenceTestHandler, InferenceCostHandler, InferenceCostImportHandler, RetryTransferHandler
     from backend.cloud_storage import StorageSettingsHandler, StorageTestHandler, UploadGrantHandler, UploadConfirmHandler, CloudImageHandler, CloudVideoPosterHandler, CloudReadHandler
     from backend.generation import ModelsHandler, GenerateHandler, HistoryHandler, OutputHandler, CancelGenerationHandler, QueueOrderHandler
     from backend.speech import SpeechSettingsHandler, SpeechJobsHandler, SpeechCancelHandler
@@ -443,6 +443,7 @@ def workspace_routes():
         (r'/api/assets/([0-9a-f]{32})/poster', VideoPosterHandler),
         (r'/api/assets/cloud', CloudAssetHandler), (r'/api/assets', UploadHandler), (r'/api/assets/([0-9a-f]{32})', AssetHandler),
         (r'/api/generations/([0-9a-f]{32})/cancel', CancelGenerationHandler),
+        (r'/api/generations/([0-9a-f]{32})/retry-transfer', RetryTransferHandler),
         (r'/api/generations/([0-9a-f]{32})/cost', InferenceCostHandler),
         (r'/api/projects/([0-9a-f]{32})/queue-order', QueueOrderHandler),
         (r'/api/models', ModelsHandler), (r'/api/projects/([0-9a-f]{32})/generate', GenerateHandler),

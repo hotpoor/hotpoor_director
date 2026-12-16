@@ -303,6 +303,21 @@ a[href^="file://"]:hover{color:#f4c078}
 
 .media-source{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:8px 0;font-size:12px;min-width:0}.media-source>span{color:var(--muted,#888)}.media-source>a{flex:1 1 180px;min-width:0;overflow-wrap:anywhere;user-select:text;color:inherit;text-decoration:underline}.media-source button{flex:none}.output-sources{padding:0 4px}.output-sources>small{display:block;margin:8px 0}
 
+.transfer-notice{min-width:0;padding:14px;border:1px solid #42556b;border-radius:8px;background:#1c2530;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.transfer-notice[data-state=failed]{border-color:#704840;background:#2a201f}
+.transfer-notice strong{display:block;color:#c4e1ff;font-size:14px}
+.transfer-notice[data-state=failed] strong{color:#ffb8a8}
+.transfer-notice p{margin:6px 0;color:#dfd9d7}
+.transfer-notice p.transfer-message{color:#ffb8a8}
+.transfer-message:empty{display:none}
+.transfer-notice>a{display:block;color:#b7caff}
+.transfer-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:10px 0}
+.transfer-actions span{flex:1 1 130px}
+#studio .transfer-actions button,#project-album .transfer-actions button{background:#f2e4db;color:#261b18;border:1px solid #f2e4db;padding:8px 14px;border-radius:5px;font-size:13px;white-space:nowrap}
+#studio .transfer-actions button:hover,#project-album .transfer-actions button:hover{background:white}
+.album-media .transfer-notice{margin:0 12px}
+.transfer-notice .media-source>a{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
 /* Batch source selection for canvas connections. */
 .canvas-selection-box{position:absolute;z-index:30;pointer-events:none;border:1px solid #8bc9ff;background:rgba(100,180,255,.14)}
 #canvas.box-import-active,#canvas.box-import-active .generation-card{cursor:crosshair}

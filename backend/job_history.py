@@ -26,6 +26,9 @@ async def history_snapshot(shards, project_id, owner_id):
     reorder = False
     for row in rows:
         body = row['body']
+        if body.get('transfer_status') == 'failed' and not body.get('error'):
+            from backend.transfer_errors import transfer_failure_detail
+            body['error'] = transfer_failure_detail(body) + '。自动转存已停止。'
         cost = job_cost(body)
         if cost:
             body['cost'] = cost

@@ -711,11 +711,75 @@
     const source=publicMediaUrl(url);if(!source)return '';
     return `<div class="media-source"><span>${esc(label)}</span><a href="${esc(source)}" target="_blank" rel="noopener noreferrer" title="${esc(source)}">${esc(source)}</a><button class="quiet" data-copy-source="${esc(source)}">复制地址</button></div>`;
   }
+  const transferRequests = new Set();
+  function transferLabel(body){
+    if(body?.provider!=='service-inference'||body.type!=='video'||body.outputs?.length)return '';
+    if(body.status==='failed'&&body.transfer_status==='failed')return '转存失败';
+    if(body.status==='running'&&body.transfer_status==='retrying')return '重新转存中';
+    return '';
+  }
+  function transferSources(body){
+    const sources=body.pending_outputs?.length?body.pending_outputs:body.source_outputs;
+    return Array.isArray(sources)?sources.map(item=>publicMediaUrl(typeof item==='string'?item:item?.url)):[];
+  }
+  function canRetryTransfer(row){
+    const b=row.body,project=state.project,urls=transferSources(b);
+    return !!(project&&!window.directorPublicShare&&(!project.permission||['owner','admin','editor'].includes(project.permission.role))
+      &&(!b.project_id||b.project_id===project.block_id)&&/^[a-f0-9]{32}$/.test(row.block_id)
+      &&transferLabel(b)&&b.transfer_status==='failed'&&!b.imported&&b.output_storage==='cloud'
+      &&b.storage_profile_id&&b.storage_profile_fingerprint&&urls.length&&urls.length<=15&&urls.every(Boolean));
+  }
+  function transferNotice(row,showAddress=false){
+    const b=row.body,label=transferLabel(b);
+    if(!label)return '';
+    const urls=transferSources(b).filter(Boolean),retry=canRetryTransfer(row),busy=transferRequests.has(row.block_id);
+    const failed=b.transfer_status==='failed';
+    const message=b.error||(failed?'自动转存已停止。':'正在将原视频保存到云存储。');
+    const links=urls.map((url,index)=>showAddress?mediaSource(url,`结果 ${index+1} · 打开 / 下载`):
+      `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">手动下载结果 ${index+1}</a>`).join('');
+    return `<section class="transfer-notice" data-state="${failed?'failed':'retrying'}">
+      <strong>视频已生成，${label}</strong><p>${esc(message)}</p>
+      ${retry?`<div class="transfer-actions"><button type="button" data-retry-transfer="${esc(row.block_id)}" ${busy?'disabled':''}>${busy?'提交中…':'再存一次'}</button><span>只重试转存到原云存储，不会重新生成。</span></div><p role="status" class="transfer-message"></p>`:''}
+      ${urls.length?`<p>原始链接可能过期，请及时下载。${b.source_received_at?' 收到时间：'+esc(date(b.source_received_at)):''}</p>${links}`:''}
+    </section>`;
+  }
+  function setTransferBusy(id,busy,message=''){
+    for(const button of document.querySelectorAll(`[data-retry-transfer="${id}"]`)){
+      button.disabled=busy;
+      button.textContent=busy?'提交中…':'再存一次';
+      button.closest('.transfer-notice').querySelector('.transfer-message').textContent=message;
+    }
+  }
+  async function retryTransfer(row){
+    if(!row||!canRetryTransfer(row)||transferRequests.has(row.block_id))return;
+    const project=state.project,id=row.block_id;
+    const before=state.history.find(job=>job.block_id===id);
+    transferRequests.add(id);
+    setTransferBusy(id,true);
+    let message='';
+    try{
+      const result=await request(`/api/generations/${id}/retry-transfer`,{});
+      if(state.project!==project)return;
+      if(result.block_id!==id||!result.body||result.body.project_id&&result.body.project_id!==project.block_id)throw Error('转存记录不匹配，请刷新查看。');
+      // A live update can arrive before the POST response, even after archival.
+      const current=state.history.find(job=>job.block_id===id);
+      if(current===before||current?.updatetime<result.updatetime){
+        receiveJobHistory({changed:[result],removed:[],reorder_available:reorderAvailable});
+      }
+    }catch(error){
+      message=error.message||'提交转存失败，请刷新查看。';
+    }finally{
+      transferRequests.delete(id);
+      if(state.project?.block_id===project.block_id)setTransferBusy(id,false,state.project===project?message:'');
+    }
+  }
   function pendingOutputSources(row){
     if(!row||row.body.outputs?.length)return '';
-    const urls=(row.body.source_outputs||row.body.pending_outputs||[]).map(output=>typeof output==='string'?output:output?.url).filter(url=>publicMediaUrl(url));
+    const notice=transferNotice(row,true);
+    if(notice)return `<section class="pending-output-sources">${notice}</section>`;
+    const urls=transferSources(row.body).filter(Boolean);
     if(!urls.length)return '';
-    return `<section class="pending-output-sources"><p>生成结果已返回，可先打开 / 下载。转存仍在继续，上游链接可能有时效。</p>${row.body.source_received_at?'<p>收到时间：'+esc(new Date(row.body.source_received_at).toLocaleString())+'</p>':''}${urls.map((url,index)=>mediaSource(url,`结果 ${index+1} · 打开 / 下载`)).join('')}</section>`;
+    return `<section class="pending-output-sources"><p>${row.body.transfer_status==='failed'?'自动转存已停止。可打开原始结果手动下载，上游链接可能有时效。':'生成结果已返回，可先打开 / 下载。转存仍在继续，上游链接可能有时效。'}</p>${row.body.source_received_at?'<p>收到时间：'+esc(new Date(row.body.source_received_at).toLocaleString())+'</p>':''}${urls.map((url,index)=>mediaSource(url,`结果 ${index+1} · 打开 / 下载`)).join('')}</section>`;
   }
   function upstreamOutputSources(row){
     const urls=(row.body.source_outputs||[]).map(output=>typeof output==='string'?output:output?.url).filter(url=>publicMediaUrl(url));
@@ -725,8 +789,8 @@
     if(body.provider!=='service-inference')return '';
     const events=body.generation_timeline||[];
     if(!events.length)return '<p class="generation-timeline">此历史任务未记录各阶段时间。</p>';
-    const labels={submitted:'提交生成',requesting_upstream:'开始请求上游',upstream_accepted:'收到上游响应',source_received:'本端收到生成结果',downloading:'开始保存本机',reading_output:'开始读取结果',uploading_output:'开始上传云存储',fetching_output:'开始云端抓取',verifying_output:'开始校验归档',archived:'归档完成'};
-    return `<section class="generation-timeline"><strong>阶段时间 · 当前浏览器时区</strong><p>相邻节点间为该阶段耗时；等待上游结果包含请求与轮询时间。</p><ol>${events.map((event,index)=>{const next=events[index+1],duration=next?Math.max(0,next.at-event.at):null;return `<li><time datetime="${new Date(event.at).toISOString()}">${esc(new Date(event.at).toLocaleString())}.${String(event.at%1000).padStart(3,'0')}</time> · ${esc(labels[event.stage]||event.stage)}${event.item?' · 结果 '+event.item:''}${duration!==null?' · 至下一节点 '+(duration/1000).toFixed(3)+' 秒':event.stage==='archived'?'':['failed','cancelled'].includes(body.status)?' · 未完成':' · 进行中'}</li>`;}).join('')}</ol></section>`;
+    const labels={submitted:'提交生成',requesting_upstream:'开始请求上游',upstream_accepted:'收到上游响应',source_received:'本端收到生成结果',transfer_failed:'转存失败',retry_transfer:'手动重试转存',downloading:'开始保存本机',reading_output:'开始读取结果',uploading_output:'开始上传云存储',fetching_output:'开始云端抓取',verifying_output:'开始校验归档',archived:'归档完成'};
+    return `<section class="generation-timeline"><strong>阶段时间 · 当前浏览器时区</strong><p>相邻节点间为该阶段耗时；等待上游结果包含请求与轮询时间。</p><ol>${events.map((event,index)=>{const next=events[index+1],duration=next?Math.max(0,next.at-event.at):null;return `<li><time datetime="${new Date(event.at).toISOString()}">${esc(new Date(event.at).toLocaleString())}.${String(event.at%1000).padStart(3,'0')}</time> · ${esc(labels[event.stage]||event.stage)}${event.stage==='transfer_failed'&&event.reason?' · '+esc(event.reason):''}${event.item?' · 结果 '+event.item:''}${duration!==null?' · 至下一节点 '+(duration/1000).toFixed(3)+' 秒':event.stage==='archived'?'':['failed','cancelled'].includes(body.status)?' · 未完成':' · 进行中'}</li>`;}).join('')}</ol></section>`;
   }
   function outputSources(row){
     return `<div class="output-sources">${row.body.outputs.map((output,index)=>{
@@ -864,7 +928,10 @@
     const determinate = (active?.body.provider==='service-inference' ? p?.phase==='remote' : sampler && p?.phase==='sampling') && Number.isFinite(p?.value) && p.maximum>0 && p.value<=p.maximum;
     const percent = determinate ? Math.floor(p.value/p.maximum*100) : null;
     const phase = active?.body.provider==='service-inference' ? cloudPhase(active.body) : active?.body.status==='stopping' ? '已请求停止，等待模型释放当前任务…' : p?.phase==='unavailable' ? '进度暂不可用，正在等待结果' : determinate ? `${samplerNodes.length>1?'阶段 '+(samplerNodes.indexOf(String(p.node))+1)+'/'+samplerNodes.length+' · ':''}采样 ${p.value} / ${p.maximum} · ${percent}%` : sampler && p?.value>=p?.maximum && samplerNodes.indexOf(String(p.node))<samplerNodes.length-1 ? '第一阶段采样完成，正在放大…' : p?.phase==='finishing' || (sampler && p?.value>=p?.maximum) ? '采样完成，正在处理输出…' : active?.body.status==='submitting' ? '正在提交…' : active?.body.status==='queued' ? '排队等待生成…' : '正在生成 / 加载模型或处理媒体…';
-    const progress = active ? `<div class="generation-progress"><div class="generation-status"><span title="${esc(phase)}">${esc(phase)}</span><span class="generation-elapsed" data-started="${Number(active.body.submitted_at || active.createtime)}" title="从任务提交开始累计，包含排队、加载和生成时间">已等待 ${elapsedText(Number(active.body.submitted_at || active.createtime))}</span>${stopButton(active)}</div><progress max="100" ${determinate?`value="${percent}"`:''} aria-label="${esc(phase)}"></progress>${activeRows.length>1?`<details class="generation-queue"><summary>本卡片还有 ${activeRows.length-1} 个任务</summary><div>${activeRows.filter(h=>h!==active).map(h=>`<div><span>${esc(labels[h.body.status])} · ${h.block_id.slice(0,6)}</span>${stopButton(h)}</div>`).join('')}</div></details>`:''}</div>` : '';
+    const retrying=active?.body.transfer_status==='retrying';
+    const started=active&&Number((retrying&&active.body.transfer_started_at)||active.body.submitted_at||active.createtime);
+    const jobLabel=body=>transferLabel(body)||labels[body.status]||body.status;
+    const progress = active ? `<div class="generation-progress"><div class="generation-status"><span title="${esc(phase)}">${esc(phase)}</span><span class="generation-elapsed" data-started="${started}" title="${retrying?'从本次重新转存开始累计':'从任务提交开始累计，包含排队、加载和生成时间'}">已等待 ${elapsedText(started)}</span>${stopButton(active)}</div><progress max="100" ${determinate?`value="${percent}"`:''} aria-label="${esc(phase)}"></progress>${activeRows.length>1?`<details class="generation-queue"><summary>本卡片还有 ${activeRows.length-1} 个任务</summary><div>${activeRows.filter(h=>h!==active).map(h=>`<div><span>${esc(jobLabel(h.body))} · ${h.block_id.slice(0,6)}</span>${stopButton(h)}</div>`).join('')}</div></details>`:''}</div>` : '';
     const progressEl=el.closest('[data-card]').querySelector('.card-progress');
     const queueOpen=progressEl.querySelector('.generation-queue')?.open;
     progressEl.innerHTML=progress;
@@ -889,7 +956,7 @@
       }
     }
     const savedPins=new Map([...el.querySelectorAll('[data-pinned-job]')].map(node=>[node.dataset.pinnedJob,{node,playing:!node.querySelector('video')?.paused}]));
-    el.innerHTML = `<div class="result-stage">${selected?.body.outputs.length ? jobMedia(selected,0,false,false) : `<div class="result-placeholder"><span>${card.type==='image'?'◧':'▷'}</span><p>${selected ? esc(selected.body.provider==='service-inference'&&['submitting','queued','running'].includes(selected.body.status)?cloudPhase(selected.body):(labels[selected.body.status] || selected.body.status)) : '你的下一帧，从这里诞生'}</p></div>`}</div>${selected?.body.outputs.length?materialHandle('output:'+selected.block_id+':0'):''}${draftAction}${pendingOutputSources(active||selected)}${selected?.body.outputs.length>1&&(selected.body.type==='image'||selected.body.params.h3_upscale>1)?`<div class="group-output-heading">${selected.body.type==='image'?'组图 · '+selected.body.outputs.length+' 张，点击查看':'超分成片 / 原始视频'}</div><div class="group-outputs">${selected.body.outputs.map((_,i)=>`<div>${jobMedia(selected,i,false,false)}<small>第 ${i+1} 张</small></div>`).join('')}</div>`:''}${selected?.body.type==='video'&&selected.body.outputs.length?videoFrameTools(`/api/outputs/${selected.block_id}/0`):''}${selected?.body.outputs.length?outputSources(selected):''}${selected?.body.outputs.length?`<label class="hide-result"><input type="checkbox" data-hide-job="${selected.block_id}"> 隐藏当前生成结果</label>`:''}<div class="pin-toolbar"><span>PIN / 对比位</span>${card.type==='video'?`<label class="sync-pins-label" title="至少固定两个视频；联动播放、暂停、进度和倍速"><input type="checkbox" class="sync-pins" ${card.syncPinPlayback?'checked':''} ${pins.length<2?'disabled':''}> 同时播放</label>`:''}<input class="pin-limit" aria-label="对比位数量" type="number" min="0" max="8" value="${card.pinLimit ?? 2}"><button class="quiet pin-current" ${selected?.body.outputs.length?'':'disabled'}>＋ 固定当前</button></div>${pins.length?`<div class="pinned-results">${pins.map(h=>`<div data-pinned-job="${h.block_id}">${jobMedia(h,0,false,false)}<button class="quiet" data-unpin="${h.block_id}" title="取消固定">✕</button></div>`).join('')}</div>`:''}<div class="history-heading"><span>生成历史 / ${rows.length}</span><small>最新在左</small></div><div class="history-cost-summary">${esc(costTotals(allRows))} · 云端费用未知 ${allRows.filter(h=>h.body.provider==='service-inference'&&!h.body.cost).length} 条（含隐藏记录）</div><div class="history-strip">${rows.map(h=>`<button data-history="${h.block_id}" class="${h===selected?'selected':''}" title="${esc(labels[h.body.status])} · ${date(h.createtime)}">${h.body.outputs.length?jobMedia(h,0,true):`<span>${esc(labels[h.body.status])}</span>`}</button>`).join('') || '<small>还没有生成记录</small>'}</div><details class="hidden-history" ${card.hiddenOpen?'open':''}><summary>已隐藏 / ${hiddenRows.length}</summary><div class="hidden-items">${hiddenRows.map(h=>`<div class="hidden-item">${jobMedia(h,0,false,false)}<small>${esc(h.body.model)} · ${date(h.createtime)}</small><button data-restore-job="${h.block_id}">恢复到生成历史</button></div>`).join('')||'<p>没有隐藏的结果</p>'}</div></details><details class="history-details" ${card.detailsOpen?'open':''}><summary>生成信息${selected?' · '+esc(labels[selected.body.status]):''}</summary>${selected?`<dl><dt>模型</dt><dd>${esc(selected.body.model)}</dd><dt>创建时间</dt><dd>${date(selected.createtime)}</dd><dt>参数</dt><dd>${esc(parameterSummary(selected.body))}</dd>${selected.body.model==='z-image'?`<dt>CFG</dt><dd>${selected.body.params.cfg ?? 4}</dd><dt>反向提示词</dt><dd>${esc(selected.body.params.negative_prompt || '未填写')}</dd>`:''}<dt>耗时</dt><dd title="${selected.body.elapsed_ms!=null?esc(selected.body.elapsed_ms+' 毫秒'):''}">${formatDuration(selected.body.elapsed_ms)}</dd><dt>费用</dt><dd>${esc(costText(selected.body))}${selected.body.provider==='service-inference'&&selected.body.type==='video'&&selected.body.remote_task_id?` <button class="quiet query-cost" data-cost-job="${selected.block_id}" ${['submitting','queued','running'].includes(selected.body.status)?'disabled':''}>查询费用</button>`:''}</dd><dt>Tokens / 用量</dt><dd>${selected.body.usage.tokens ?? '未提供'}</dd><dt>提示词</dt><dd>${esc(selected.body.params.prompt)}</dd>${selected.body.provider==='service-inference'?`<dt>使用 Key</dt><dd>${esc(selected.body.credential_name||'原有 Key')}</dd><dt>结果保存位置</dt><dd>${esc(selected.body.output_storage==='cloud'?'云存储 · '+(selected.body.storage_profile_name||'已选配置'):'本机')}</dd><dt>云端任务 ID</dt><dd>${esc(selected.body.remote_task_id||'同步图片请求')}</dd><dt>服务用量</dt><dd>${esc(JSON.stringify(selected.body.usage))}</dd><dt>参考 URL</dt><dd>${esc(['first_frame','last_frame','image_urls','video_urls','audio_urls'].map(k=>selected.body.params[k]||'').filter(Boolean).join('\n')||'无')}</dd>`:''}${selected.body.error?`<dt>错误</dt><dd>${esc(selected.body.error)}</dd>`:''}</dl>${generationTimeline(selected.body)}<div class="history-materials-heading">本次使用素材 · ${(selected.body.refs || []).length}</div>${historyMaterials(selected.body)}<button class="quiet reuse-params" data-job="${selected.block_id}">复用这次参数</button>`:'<p>选择一条历史查看模型、参数和用量。</p>'}</details>`;
+    el.innerHTML = `<div class="result-stage" ${transferLabel(selected?.body)?'hidden':''}>${selected?.body.outputs.length ? jobMedia(selected,0,false,false) : `<div class="result-placeholder"><span>${card.type==='image'?'◧':'▷'}</span><p>${selected ? esc(selected.body.provider==='service-inference'&&['submitting','queued','running'].includes(selected.body.status)?cloudPhase(selected.body):jobLabel(selected.body)) : '你的下一帧，从这里诞生'}</p></div>`}</div>${selected?.body.outputs.length?materialHandle('output:'+selected.block_id+':0'):''}${draftAction}${pendingOutputSources(selected)||pendingOutputSources(active)}${selected?.body.outputs.length>1&&(selected.body.type==='image'||selected.body.params.h3_upscale>1)?`<div class="group-output-heading">${selected.body.type==='image'?'组图 · '+selected.body.outputs.length+' 张，点击查看':'超分成片 / 原始视频'}</div><div class="group-outputs">${selected.body.outputs.map((_,i)=>`<div>${jobMedia(selected,i,false,false)}<small>第 ${i+1} 张</small></div>`).join('')}</div>`:''}${selected?.body.type==='video'&&selected.body.outputs.length?videoFrameTools(`/api/outputs/${selected.block_id}/0`):''}${selected?.body.outputs.length?outputSources(selected):''}${selected?.body.outputs.length?`<label class="hide-result"><input type="checkbox" data-hide-job="${selected.block_id}"> 隐藏当前生成结果</label>`:''}<div class="pin-toolbar"><span>PIN / 对比位</span>${card.type==='video'?`<label class="sync-pins-label" title="至少固定两个视频；联动播放、暂停、进度和倍速"><input type="checkbox" class="sync-pins" ${card.syncPinPlayback?'checked':''} ${pins.length<2?'disabled':''}> 同时播放</label>`:''}<input class="pin-limit" aria-label="对比位数量" type="number" min="0" max="8" value="${card.pinLimit ?? 2}"><button class="quiet pin-current" ${selected?.body.outputs.length?'':'disabled'}>＋ 固定当前</button></div>${pins.length?`<div class="pinned-results">${pins.map(h=>`<div data-pinned-job="${h.block_id}">${jobMedia(h,0,false,false)}<button class="quiet" data-unpin="${h.block_id}" title="取消固定">✕</button></div>`).join('')}</div>`:''}<div class="history-heading"><span>生成历史 / ${rows.length}</span><small>最新在左</small></div><div class="history-cost-summary">${esc(costTotals(allRows))} · 云端费用未知 ${allRows.filter(h=>h.body.provider==='service-inference'&&!h.body.cost).length} 条（含隐藏记录）</div><div class="history-strip">${rows.map(h=>`<button data-history="${h.block_id}" class="${h===selected?'selected':''}" title="${esc(jobLabel(h.body))} · ${date(h.createtime)}">${h.body.outputs.length?jobMedia(h,0,true):`<span>${esc(jobLabel(h.body))}</span>`}</button>`).join('') || '<small>还没有生成记录</small>'}</div><details class="hidden-history" ${card.hiddenOpen?'open':''}><summary>已隐藏 / ${hiddenRows.length}</summary><div class="hidden-items">${hiddenRows.map(h=>`<div class="hidden-item">${jobMedia(h,0,false,false)}<small>${esc(h.body.model)} · ${date(h.createtime)}</small><button data-restore-job="${h.block_id}">恢复到生成历史</button></div>`).join('')||'<p>没有隐藏的结果</p>'}</div></details><details class="history-details" ${card.detailsOpen?'open':''}><summary>生成信息${selected?' · '+esc(jobLabel(selected.body)):''}</summary>${selected?`<dl><dt>模型</dt><dd>${esc(selected.body.model)}</dd><dt>创建时间</dt><dd>${date(selected.createtime)}</dd><dt>参数</dt><dd>${esc(parameterSummary(selected.body))}</dd>${selected.body.model==='z-image'?`<dt>CFG</dt><dd>${selected.body.params.cfg ?? 4}</dd><dt>反向提示词</dt><dd>${esc(selected.body.params.negative_prompt || '未填写')}</dd>`:''}<dt>耗时</dt><dd title="${selected.body.elapsed_ms!=null?esc(selected.body.elapsed_ms+' 毫秒'):''}">${formatDuration(selected.body.elapsed_ms)}</dd><dt>费用</dt><dd>${esc(costText(selected.body))}${selected.body.provider==='service-inference'&&selected.body.type==='video'&&selected.body.remote_task_id?` <button class="quiet query-cost" data-cost-job="${selected.block_id}" ${['submitting','queued','running'].includes(selected.body.status)?'disabled':''}>查询费用</button>`:''}</dd><dt>Tokens / 用量</dt><dd>${selected.body.usage.tokens ?? '未提供'}</dd><dt>提示词</dt><dd>${esc(selected.body.params.prompt)}</dd>${selected.body.provider==='service-inference'?`<dt>使用 Key</dt><dd>${esc(selected.body.credential_name||'原有 Key')}</dd><dt>结果保存位置</dt><dd>${esc(selected.body.output_storage==='cloud'?'云存储 · '+(selected.body.storage_profile_name||'已选配置'):'本机')}</dd><dt>云端任务 ID</dt><dd>${esc(selected.body.remote_task_id||'同步图片请求')}</dd><dt>服务用量</dt><dd>${esc(JSON.stringify(selected.body.usage))}</dd><dt>参考 URL</dt><dd>${esc(['first_frame','last_frame','image_urls','video_urls','audio_urls'].map(k=>selected.body.params[k]||'').filter(Boolean).join('\n')||'无')}</dd>`:''}${selected.body.error?`<dt>错误</dt><dd>${esc(selected.body.error)}</dd>`:''}</dl>${generationTimeline(selected.body)}<div class="history-materials-heading">本次使用素材 · ${(selected.body.refs || []).length}</div>${historyMaterials(selected.body)}<button class="quiet reuse-params" data-job="${selected.block_id}">复用这次参数</button>`:'<p>选择一条历史查看模型、参数和用量。</p>'}</details>`;
     for(const node of el.querySelectorAll('[data-pinned-job]')){const previous=savedPins.get(node.dataset.pinnedJob);if(previous){node.replaceWith(previous.node);const video=previous.node.querySelector('video');if(previous.playing&&video?.paused)pinAction(video,'play',()=>video.play());}}
     refreshDraftExpiry();
     paintGenerationFeedback(card.id);
@@ -916,6 +983,12 @@
     const previous=state.history;
     const oldByCard=historyByCard(previous),newByCard=historyByCard(rows);
     state.history=rows;
+    if($('#project-album')?.open){
+      const oldTransfers=new Map(previous.map(row=>[row.block_id,transferLabel(row.body)]));
+      if(rows.some(row=>transferLabel(row.body)!==(oldTransfers.get(row.block_id)||''))){
+        window.dispatchEvent(new Event('director-transfer-updated'));
+      }
+    }
     for(const card of cards()){
       const before=oldByCard.get(card.id)||[],after=newByCard.get(card.id)||[];
       if(card!==selectedCard&&JSON.stringify(before)===JSON.stringify(after))continue;
@@ -976,6 +1049,10 @@
     const labels={completed:'已完成',failed:'失败',running:'生成中',queued:'排队中',submitting:'提交中',cancelled:'已停止',stopping:'正在停止'};
     $('#spending-rows').innerHTML=rows.map(h=>{const b=h.body;return `<tr><td>${date(h.createtime)}<small>${esc(b.remote_task_id||h.block_id)}</small></td><td>${esc(state.models.find(m=>m.id===b.model)?.name||b.model)}<small>${esc(b.credential_name||'本地')}</small></td><td>${esc(labels[b.status]||b.status)}<small>${esc(parameterSummary(b))}</small></td><td>${esc(costText(b))}${b.cost?.effective_per_1m_tokens?`<small>本次折算单价 ${esc(b.cost.currency)} ${Number(b.cost.effective_per_1m_tokens).toFixed(4)} / 百万视频 Tokens</small>`:''}</td><td>${b.provider==='service-inference'&&b.type==='video'&&b.remote_task_id?`<button class="quiet query-cost" data-cost-job="${h.block_id}" ${['submitting','queued','running'].includes(b.status)?'disabled':''}>查询费用</button>`:''}</td></tr>`;}).join('')||'<tr><td colspan="5">没有符合条件的生成记录</td></tr>';
   }
+  $('#studio').addEventListener('click',event=>{
+    const button=event.target.closest('[data-retry-transfer]');
+    if(button&&!button.disabled)void retryTransfer(state.history.find(row=>row.block_id===button.dataset.retryTransfer));
+  });
   document.addEventListener('click',async event=>{
     const button=event.target.closest('[data-cost-job]');if(!button)return;
     const projectId=state.project?.block_id;button.disabled=true;
@@ -994,7 +1071,7 @@
     if(queueDrag)return;
     const pending=pendingQueue(),labels={running:'生成中',queued:'排队中',submitting:'提交中',stopping:'正在停止'};
     const html=rows.map(h=>{const b=h.body,index=pending.indexOf(h.block_id),movable=index>=0&&reorderAvailable&&!queueMoving;
-      return `<article class="queue-item" data-queue-job="${h.block_id}" draggable="${movable}"><div class="queue-item-heading"><span>${movable?'⠿ ':''}${labels[b.status]}${b.queue_position?' · 第 '+b.queue_position+' 位':''}</span><code>${h.block_id.slice(0,6)}</code></div><strong>${esc(state.models.find(m=>m.id===b.model)?.name||b.model)}</strong><p>${esc(b.params.prompt)}</p><small>${esc(parameterSummary(b))}</small><div class="queue-actions"><button class="quiet" data-locate-card="${b.card_id}" ${cardById(b.card_id)?'':'disabled'}>定位卡片</button><button class="quiet" data-queue-stop="${h.block_id}" ${b.provider==='service-inference'||stoppingJobs.has(h.block_id)||['submitting','stopping'].includes(b.status)?'disabled':''}>${b.provider==='service-inference'?'云端不支持取消':b.status==='queued'?'取消排队':b.status==='stopping'?'正在停止':'停止生成'}</button><button class="quiet" data-queue-up="${h.block_id}" aria-label="上移任务" ${movable&&index>0?'':'disabled'}>↑</button><button class="quiet" data-queue-down="${h.block_id}" aria-label="下移任务" ${movable&&index<pending.length-1?'':'disabled'}>↓</button></div></article>`;
+      return `<article class="queue-item" data-queue-job="${h.block_id}" draggable="${movable}"><div class="queue-item-heading"><span>${movable?'⠿ ':''}${transferLabel(b)||labels[b.status]}${b.queue_position?' · 第 '+b.queue_position+' 位':''}</span><code>${h.block_id.slice(0,6)}</code></div><strong>${esc(state.models.find(m=>m.id===b.model)?.name||b.model)}</strong><p>${esc(b.params.prompt)}</p><small>${esc(parameterSummary(b))}</small><div class="queue-actions"><button class="quiet" data-locate-card="${b.card_id}" ${cardById(b.card_id)?'':'disabled'}>定位卡片</button><button class="quiet" data-queue-stop="${h.block_id}" ${b.provider==='service-inference'||stoppingJobs.has(h.block_id)||['submitting','stopping'].includes(b.status)?'disabled':''}>${b.provider==='service-inference'?'云端不支持取消':b.status==='queued'?'取消排队':b.status==='stopping'?'正在停止':'停止生成'}</button><button class="quiet" data-queue-up="${h.block_id}" aria-label="上移任务" ${movable&&index>0?'':'disabled'}>↑</button><button class="quiet" data-queue-down="${h.block_id}" aria-label="下移任务" ${movable&&index<pending.length-1?'':'disabled'}>↓</button></div></article>`;
     }).join('')||'<div class="queue-empty">暂无排队任务<br><small>从画布卡片提交生成后会显示在这里。</small></div>';
     if($('#queue-items')._markup!==html){$('#queue-items').innerHTML=html;$('#queue-items')._markup=html;}
   }
@@ -1809,12 +1886,12 @@
     for(const row of state.history){
       if(!chatCardIds.has(row.body.card_id))continue;
       const batch=batches.get(row.block_id);
-      const label=labels[row.body.status]||row.body.status;
+      const label=transferLabel(row.body)||labels[row.body.status]||row.body.status;
       turns.push({time:batch?.time??row.createtime,order:batch?.order??0,
         markup:`<article class="generation-chat-turn" data-chat-job="${row.block_id}">
         <p class="generation-chat-message">${esc(row.body.params?.prompt)}</p>
         <small class="canvas-turn-meta" title="${esc(row.body.credential_name)}"><strong class="canvas-turn-model">${esc(String(row.body.model??'').replace(/^si:/,''))}</strong><time>${date(row.createtime)}</time><span class="canvas-turn-status" data-state="${esc(row.body.status)}">${batch?`${esc(batch.label)} · `:''}${esc(label)}</span></small>
-        ${row.body.error?`<p class="canvas-response-state" data-state="error" data-result-part="error">${esc(row.body.error)}</p>`:''}
+        ${transferNotice(row)||(row.body.error?`<p class="canvas-response-state" data-state="error" data-result-part="error">${esc(row.body.error)}</p>`:'')}
         ${row.body.outputs.map((_,index)=>`<div data-result-part="output:${index}">${jobMedia(row,index,false,false)}${materialHandle('output:'+row.block_id+':'+index)}</div>`).join('')}
       </article>`});
     }
@@ -2153,6 +2230,7 @@
       const card={id:uid(),type:'asset',mode:'media',asset_id:asset.id,name:asset.name,mime:asset.mime,size:asset.size,x:cards().length?Math.max(...cards().map(c=>c.x+c.w))+80:40,y:40,w:420,h:240};
       cards().push(card);const el=document.createElement('article');el.className='generation-card';el.dataset.card=card.id;$('#canvas-world').append(el);renderCard(card);changed();$('#canvas-empty').hidden=true;await save();
     },
+    transferNotice, retryTransfer,
     changed, describeMedia, cardName, materials:()=>state.project ? commentMaterials() : [],
     save, openProject, refreshProject, receiveJobHistory, busy:()=>!!(drag||wireDrag||boxImport||uploading||importing||window.directorComments?.busy()||[...(window.directorTimeline?.instances.values()||[])].some(i=>i.busy())), dirty:()=>state.version!==state.saved, currentProject:()=>state.project,
     async refreshModels(){const project=state.project;const data=await request(modelPath(project));if(state.project!==project)return;applyModels(data);if(data.model_error)tell(data.model_error);if(project){renderCanvas();refreshGenerationChatModels();refreshPreferredMedia();await canvasDialogue.refreshModels();}},

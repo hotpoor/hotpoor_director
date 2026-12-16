@@ -21,6 +21,7 @@ from backend import aliyun_video, kling_native
 from backend.workspace import PrivateHandler, owned, ID
 from backend.cloud_storage import TTL, StorageError, StorageProfileChanged
 from backend.billing import reported_cost, job_cost, log_charges
+from backend.transfer_errors import transfer_failure, transfer_failure_detail
 
 BASE_URL = 'https://model.service-inference.ai'
 ACTIVE = ('submitting', 'queued', 'running')
@@ -627,8 +628,12 @@ async def download_memory(url, progress=None):
         if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
             raise ValueError('生成文件地址不是公网地址')
         chunks = []; size = 0; pending = None; reported = 0
+        receiving = True
         def receive(data):
             nonlocal size, pending, reported
+            # Cancelling Tornado's fetch future may leave its streaming callback alive.
+            if not receiving:
+                return
             size += len(data)
             if size > MAX_OUTPUT: raise ValueError('生成文件超过转存上限')
             chunks.append(data)
@@ -640,11 +645,13 @@ async def download_memory(url, progress=None):
             response = await AsyncHTTPClient().fetch(HTTPRequest(url, request_timeout=1800, connect_timeout=20,
                 follow_redirects=False, streaming_callback=receive), raise_error=False)
         finally:
+            receiving = False
             if pending is not None: await pending
         if progress: await progress(size)
         if response.code in (301, 302, 303, 307, 308):
             url = urljoin(url, response.headers.get('Location', '')); continue
-        if response.code != 200 or not size: raise ValueError('生成文件读取失败')
+        if response.code != 200: raise HTTPClientError(response.code)
+        if not size: raise ValueError('生成文件读取失败')
         return b''.join(chunks)
     raise ValueError('生成文件重定向过多')
 
@@ -670,6 +677,68 @@ def remote_progress(task):
         if stage in ('downloading', 'uploading', 'validating', 'preparing', 'processing', 'pending'):
             result['stage'] = stage
     return result
+
+
+CLOUD_TRANSFER_SECONDS = 30 * 60
+CLOUD_TRANSFER_ATTEMPT_SECONDS = 10 * 60
+CLOUD_TRANSFER_ATTEMPTS = 3
+
+
+def transfer_sources(body):
+    # Use the full ordered list, never a client URL or a filtered subset of a multi-output task.
+    items = body.get('pending_outputs') or body.get('source_outputs')
+    if not isinstance(items, list) or not 1 <= len(items) <= 15:
+        raise ValueError('任务没有返回有效生成文件')
+    return [public_url(item.get('url') if isinstance(item, dict) else item) for item in items]
+
+
+class RetryTransferHandler(PrivateHandler):
+    async def post(self, job_id):
+        if self.data():
+            raise tornado.web.HTTPError(400, reason='重试只使用原任务的结果和存储配置')
+        # The project manager owns manual transfers, even when a collaborator clicks.
+        settings = self.application.settings
+        if settings['config'].get('cloud_mode') and self.collaboration_role not in ('owner', 'admin', 'editor'):
+            raise tornado.web.HTTPError(403, reason='仅画布编辑成员可重试转存')
+        manager = settings['inference_manager']
+        async with manager.lock:
+            async with self.jobs.connection() as conn:
+                row = await (await conn.execute(
+                    "SELECT body FROM entities WHERE block_id=%s FOR UPDATE", (job_id,), block_id=job_id)).fetchone()
+                body = (row or {}).get('body', {})
+                if (body.get('kind') != 'generation' or body.get('owner_id') != self.owner or
+                        settings['config'].get('cloud_mode') and body.get('project_id') != self.collaboration_project):
+                    raise tornado.web.HTTPError(404, reason='生成任务不属于此画布')
+                if (body.get('provider') != PROVIDER or body.get('type') != 'video' or body.get('imported')
+                        or body.get('output_storage') != 'cloud' or not body.get('storage_profile_id')
+                        or not body.get('storage_profile_fingerprint')):
+                    raise tornado.web.HTTPError(400, reason='仅可重试有原存储配置的云端视频转存')
+                if (body.get('status') != 'failed' or body.get('transfer_status') != 'failed'
+                        or body.get('outputs') or job_id in manager.tasks):
+                    raise tornado.web.HTTPError(409, reason='仅可重试已停止且尚未保存的视频，请刷新任务状态')
+                try:
+                    transfer_sources(body)
+                except (TypeError, ValueError):
+                    raise tornado.web.HTTPError(400, reason='没有完整的原视频链接，请到服务商控制台核对结果') from None
+                now = time.time_ns() // 1_000_000
+                timeline = list(body.get('generation_timeline') or [])
+                # Retain the previous diagnosis after success clears the current error.
+                failed_at = (body.get('failure') or {}).get('at')
+                if isinstance(failed_at, int) and 0 < failed_at <= now:
+                    timeline.append({'stage': 'transfer_failed', 'at': failed_at,
+                                     'reason': transfer_failure_detail(body)})
+                timeline.append({'stage': 'retry_transfer', 'at': now})
+                patch = dict(status='running', remote_status='reading_output', transfer_status='retrying',
+                             transfer_started_at=now, transfer_retries=body.get('transfer_retries', 0) + 1,
+                             progress={'phase': 'saving'}, failure=None, error=None,
+                             generation_timeline=timeline)
+                if worker := settings['config'].get('generation_worker'):
+                    patch['generation_worker'] = worker
+                result = await (await conn.execute(
+                    'UPDATE entities SET body=body || %s WHERE block_id=%s RETURNING *',
+                    (Jsonb(patch), job_id), block_id=job_id)).fetchone()
+            manager.launch(job_id, result['body'])
+        self.finish(result)
 
 
 class InferenceManager:
@@ -700,14 +769,16 @@ class InferenceManager:
         async with self.pool.connection() as conn:
             rows = await (await conn.scan("SELECT * FROM entities WHERE body->>'kind'='generation' AND body->>'provider'=%s AND body->>'status' IN ('submitting','queued','running')", (PROVIDER,))).fetchall()
         for row in rows:
-            if self.config.get('cloud_owner') and row['body'].get('credential_owner', row['body'].get('owner_id')) != self.config['cloud_owner']:
-                continue
             body = row['body']
+            manual = body.get('transfer_status') == 'retrying'
+            worker_owner = body['owner_id'] if manual else body.get('credential_owner', body.get('owner_id'))
+            if self.config.get('cloud_owner') and worker_owner != self.config['cloud_owner']:
+                continue
             job_id = row['block_id']
             if self.config.get('generation_handoff_port') and body.get('generation_worker') != self.config['generation_worker']:
                 if job_id not in self.tasks:
                     self.track(job_id, self.wait_for_previous_worker(job_id))
-            elif body.get('remote_task_id'):
+            elif manual or body.get('remote_task_id'):
                 self.launch(job_id, body)
             else:
                 await self.interrupted_submission(job_id)
@@ -733,7 +804,7 @@ class InferenceManager:
             misses = 0 if healthy else misses + 1
             if misses >= 3:
                 body = row['body']
-                if body.get('remote_task_id'):
+                if body.get('transfer_status') == 'retrying' or body.get('remote_task_id'):
                     await self.run(job_id, dict(body), None)
                 else:
                     await self.interrupted_submission(job_id)
@@ -758,15 +829,21 @@ class InferenceManager:
     async def store_outputs(self, job_id, body, outputs):
         if body.get('output_storage') == 'cloud' or self.config.get('cloud_mode'):
             if not isinstance(outputs, list) or not 1 <= len(outputs) <= 15: raise ValueError('任务没有返回有效生成文件')
-            from backend.cloud_storage import store_generated, fetch_generated_video
+            from backend.cloud_storage import config_for_owner, store_generated, fetch_generated_video
+            storage_config = self.config
+            if body.get('transfer_status') == 'retrying' and not body.get('storage_owner'):
+                # Older jobs used the credential account's storage and object ownership.
+                storage_config = config_for_owner(self.config, body.get('credential_owner'))
             result = []
             for index, output in enumerate(outputs):
                 async def phase(stage, **counts):
+                    if body.get('_transfer_closed'):
+                        return
                     body['_output_phase'] = stage
                     await self.mark_stage(job_id,body,stage,item=index+1)
                     await self.update(job_id, remote_status=stage, error=None, progress={'phase': 'saving', 'maximum': len(outputs), 'item': index + 1, **counts})
                 if body['type'] == 'video':
-                    direct = await fetch_generated_video(self.config, self.pool, body, output.get('url') if isinstance(output, dict) else output, f'{job_id}-{index}', phase)
+                    direct = await fetch_generated_video(storage_config, self.pool, body, output.get('url') if isinstance(output, dict) else output, f'{job_id}-{index}', phase)
                     if direct:
                         result.append(direct)
                         continue
@@ -776,12 +853,18 @@ class InferenceManager:
                 else:
                     async def received(size):
                         await phase('reading_output', bytes=size)
-                    raw = await download_memory(output.get('url') if isinstance(output, dict) else output, progress=received)
+                    url = output.get('url') if isinstance(output, dict) else output
+                    if body['type'] == 'video' and (body.get('transfer_status') == 'retrying' or
+                            (body.get('failure') or {}).get('stage') == 'reading_output'):
+                        from backend.video_transfer import download_video
+                        raw = await download_video(url, progress=received)
+                    else:
+                        raw = await download_memory(url, progress=received)
                 if not raw or len(raw) > MAX_OUTPUT: raise ValueError('生成文件大小异常')
                 mime = 'video/mp4' if body['type'] == 'video' else 'image/png' if raw.startswith(b'\x89PNG') else 'image/webp' if raw.startswith(b'RIFF') and raw[8:12] == b'WEBP' else 'image/jpeg'
                 if body.get('storage_profile_id'):
                     body['_output_phase'] = 'uploading_output'
-                    uploaded = await store_generated(self.config, self.pool, body, raw, mime, f'{job_id}-{index}', phase)
+                    uploaded = await store_generated(storage_config, self.pool, body, raw, mime, f'{job_id}-{index}', phase)
                 else:
                     # Older online jobs predate pinned storage profiles.
                     from backend.sync import upload_bytes
@@ -822,6 +905,64 @@ class InferenceManager:
             result.append({'filename':filename,'mime':'video/mp4' if extension=='mp4' else 'image/'+('jpeg' if extension=='jpg' else extension)})
         return result
 
+    async def archive_cloud_outputs(self, job_id, body, outputs, sources, usage, received_at):
+        """Give a manual save a fresh deadline without repeating upstream generation."""
+        manual = body.get('transfer_status') == 'retrying'
+        started = body['transfer_started_at'] if manual else received_at
+        deadline = started + CLOUD_TRANSFER_SECONDS * 1000
+        attempts = 0 if manual else body.get('transfer_attempts', 0)
+        limit = 1 if manual else CLOUD_TRANSFER_ATTEMPTS
+        failure = body.get('failure')
+        while attempts < limit:
+            remaining = (deadline - time.time_ns() // 1_000_000) / 1000
+            if remaining <= 0:
+                break
+            attempts += 1
+            if not manual:
+                body['transfer_attempts'] = attempts
+                await self.update(job_id, transfer_attempts=attempts)
+            # Isolate callbacks left behind by an expired HTTP request from later attempts.
+            attempt = dict(body, failure=failure)
+            try:
+                async with asyncio.timeout(remaining if manual else min(remaining, CLOUD_TRANSFER_ATTEMPT_SECONDS)):
+                    return await self.store_outputs(job_id, attempt, outputs)
+            except Exception as error:
+                failure = transfer_failure(error, attempt.get('_output_phase'), attempts)
+                if isinstance(error, StorageProfileChanged) or not isinstance(
+                        error, (HTTPClientError, ProviderError, OSError, ValueError, StorageError, tornado.web.HTTPError)):
+                    break
+            finally:
+                attempt['_transfer_closed'] = True
+            remaining = (deadline - failure['at']) / 1000
+            if attempts >= limit or remaining <= 0:
+                break
+            await self.update(job_id, failure=failure,
+                              error=f"{failure['message']}。正在等待自动重试（{attempts}/{limit}）")
+            await asyncio.sleep(min(5, remaining))
+
+        if not failure or not failure.get('message'):
+            failure = transfer_failure(TimeoutError(), (failure or {}).get('stage'), attempts)
+        message = failure['message'] + ('。本次手动转存已停止。' if manual else '。已停止自动转存。')
+        if not sources:
+            message += '服务商未提供可下载的原始链接，请在服务商控制台查看结果。'
+        else:
+            message += '也可打开原始链接手动下载。'
+        await self.update(job_id, status='failed', remote_status='completed', transfer_status='failed',
+                          failure=failure, error=message, usage=usage, progress={'phase': 'transfer_failed'})
+
+    async def retry_transfer(self, job_id, body):
+        # This path also runs on restart. Never load the generation key or submit/poll a task.
+        try:
+            sources = transfer_sources(body)
+            usage = body.get('usage') or body.get('pending_usage') or {}
+            local = await self.archive_cloud_outputs(job_id, body, sources, sources, usage, body['transfer_started_at'])
+            if local is not None:
+                await self.finish_archive(job_id, body, local, usage)
+        except Exception as error:
+            failure = transfer_failure(error, 'downloading', 1)
+            await self.update(job_id, status='failed', remote_status='completed', transfer_status='failed',
+                              failure=failure, error=failure['message'], progress={'phase': 'transfer_failed'})
+
     async def complete(self, job_id, body, outputs, usage):
         await self.mark_stage(job_id,body,'source_received',once=True)
         sources=[]
@@ -829,15 +970,30 @@ class InferenceManager:
             url=output.get('url') if isinstance(output,dict) else output
             try:sources.append(public_url(url))
             except (ValueError,TypeError):continue
-        if sources:await self.update(job_id,source_outputs=sources,source_received_at=next(event['at'] for event in body['generation_timeline'] if event['stage']=='source_received'))
-        local = await self.store_outputs(job_id,body,outputs)
-        await self.mark_stage(job_id,body,'archived',once=True)
-        usage = dict(usage) if isinstance(usage,dict) else {}
-        usage['tokens'] = usage.get('total_tokens',usage.get('output_tokens'))
-        await self.update(job_id,status='completed',outputs=local,usage=usage,
-                          error=None,pending_outputs=None,pending_usage=None,failure=None,progress={'phase':'completed'},elapsed_ms=time.time_ns()//1_000_000-body['submitted_at'])
+        received_at = next(event['at'] for event in body['generation_timeline'] if event['stage'] == 'source_received')
+        await self.update(job_id, source_received_at=received_at, **({'source_outputs': sources} if sources else {}))
+        usage = dict(usage) if isinstance(usage, dict) else {}
+        usage['tokens'] = usage.get('total_tokens', usage.get('output_tokens'))
+        if body.get('output_storage') == 'cloud' or self.config.get('cloud_mode'):
+            local = await self.archive_cloud_outputs(job_id, body, outputs, sources, usage, received_at)
+            if local is None:
+                return
+        else:
+            local = await self.store_outputs(job_id, body, outputs)
+        await self.finish_archive(job_id, body, local, usage)
+
+    async def finish_archive(self, job_id, body, local, usage):
+        await self.mark_stage(job_id, body, 'archived', once=True)
+        await self.update(job_id, status='completed', outputs=local, usage=usage,
+                          **({'transfer_status': 'completed', 'remote_status': 'completed'}
+                             if body.get('transfer_status') == 'retrying' else {}),
+                          error=None, pending_outputs=None, pending_usage=None, failure=None,
+                          progress={'phase': 'completed'}, elapsed_ms=time.time_ns()//1_000_000-body['submitted_at'])
 
     async def run(self, job_id, body, payload):
+        if body.get('transfer_status') == 'retrying':
+            await self.retry_transfer(job_id, body)
+            return
         try:
             key = load_key(self.config,body.get('credential_id','legacy'))
             if not key:

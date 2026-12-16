@@ -941,8 +941,10 @@ def test_provider_result_links_are_persisted_before_transfer_and_survive_failure
         assert pool.rows['a']['body']['source_outputs']==[url]
         assert pool.rows['a']['body'].get('outputs',[])==[]
         raise ValueError('transfer unavailable')
-    with patch.object(manager,'store_outputs',blocked):
-        with pytest.raises(ValueError):asyncio.run(manager.complete('a',body,[{'url':url},{'b64_json':'not-a-url'},{'url':'javascript:bad'}],{}))
+    with patch.object(manager,'store_outputs',blocked), patch('backend.inference.asyncio.sleep', AsyncMock()):
+        asyncio.run(manager.complete('a',body,[{'url':url},{'b64_json':'not-a-url'},{'url':'javascript:bad'}],{}))
+    assert body['status'] == body['transfer_status'] == 'failed'
+    assert body['transfer_attempts'] == 3 and 'transfer unavailable' not in body['error']
     assert pool.rows['a']['body']['source_outputs']==[url]
 
 
@@ -1004,7 +1006,8 @@ def test_deleted_storage_profile_fails_video_transfer_without_retry(tmp_path):
     result = pool.rows['a']['body']
     assert result['status'] == 'failed'
     assert result['remote_status'] == 'completed'
-    assert result['progress'] == {'phase': 'failed'}
+    assert result['progress'] == {'phase': 'transfer_failed'}
+    assert result['transfer_status'] == 'failed'
     assert '云存储配置已更改或删除' in result['error']
     assert result['source_outputs'] == [url]
     request.assert_awaited_once()

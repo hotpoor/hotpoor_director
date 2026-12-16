@@ -97,6 +97,8 @@
   // Capture before card/timeline handlers. Unknown or expired leases fail closed.
   function gate(event){
     const key=resource(event.target);if(!key||!editable())return;
+    // Downloading or retrying a saved job never edits the card itself.
+    if(event.target.closest('.transfer-notice a,.transfer-notice button'))return;
     if(event.target.closest('video,audio,[data-tl=play],[data-tl=home],[data-tl=close],[data-edit-dimensions]'))return;
     if(event.type==='pointerdown'&&event.target.closest('[data-tl=scroll]')&&!event.target.closest('[data-id],[data-tl=origin]'))return;
     if(event.type==='keydown'&&(event.key==='Tab'||event.key==='Escape'))return;
