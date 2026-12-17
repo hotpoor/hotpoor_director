@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101010">
   <title>Hotpoor Director · 导演工作站</title>
-  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=20261217-compact-toolbar">
+  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=20261217-viewport">
   <link rel="stylesheet" href="/static/dialogs.css?v=staged-generation">
   <link rel="stylesheet" href="/static/timeline.css">
   <link rel="stylesheet" href="/static/album.css">
@@ -52,6 +52,21 @@
           <button role="menuitem" tabindex="-1" id="edit-project">项目设置</button>
           <button role="menuitem" tabindex="-1" id="share-project" hidden>分享与成员</button>
           <button role="menuitem" tabindex="-1" id="project-cost-query" hidden>费用查询</button>
+        </div>
+        <button id="presentation-button" class="quiet" popovertarget="presentation-menu" aria-haspopup="menu" hidden>演示</button>
+        <div id="presentation-menu" class="canvas-menu" popover role="menu" aria-labelledby="presentation-button">
+          <button id="present-toggle" role="menuitem" tabindex="-1" hidden>开启演示</button>
+          <div id="follow-actions" hidden>
+            <button id="follow-return" role="menuitem" tabindex="-1">退出跟随，回到原视角</button>
+            <button id="follow-keep" role="menuitem" tabindex="-1">退出跟随，保留此视角</button>
+          </div>
+          <div id="presenters-heading">跟随视角</div>
+          <div id="presenters" role="group" aria-labelledby="presenters-heading"></div>
+        </div>
+        <div id="presentation-ended" role="status" hidden>
+          <span>演示已结束，已回到原视角</span>
+          <button id="keep-last-view" class="quiet">保留演示视角</button>
+          <button id="dismiss-view" class="quiet" aria-label="关闭提示">✕</button>
         </div>
         <button id="open-project-album" class="quiet">项目相册</button>
         <select id="asset-import-mode" aria-label="素材与云端生成结果保存方式" title="同时决定新素材与云端生成结果保存到本机或云存储"><option value="local">添加到本机</option><option value="cloud">直传云存储</option></select>
@@ -179,7 +194,7 @@
   <script src="/static/dialogs.js?v=staged-generation"></script>
   <script src="/static/live-merge.js"></script>
   <script src="/static/canvas-dialogue.js?v=canvas-materials"></script>
-  <script src="/static/studio.js?v=20261217-toolbar"></script>
+  <script src="/static/studio.js?v=20261217-viewport"></script>
   <script src="/static/speech.js"></script>
   <script src="/static/timeline.js?v=20261130-timeline-poster"></script>
   <script src="/static/album.js?v=20261217-toolbar"></script>
@@ -189,7 +204,8 @@
   <script src="/static/preview.js"></script>
   <script src="/static/sync.js"></script><script src="/static/sync-queue.js"></script>
   <script src="/static/collaboration.js?v=20261217-toolbar"></script>
-  <script src="/static/live-editing.js?v=20261215-transfer"></script>
+  <script src="/static/presentation.js?v=20261217-viewport"></script>
+  <script src="/static/live-editing.js?v=20261217-viewport"></script>
   <script src="/static/dialogue-settings.js"></script>
   <script src="/static/dialogue-model-picker.js"></script>
   <script src="/static/dialogue.js"></script>

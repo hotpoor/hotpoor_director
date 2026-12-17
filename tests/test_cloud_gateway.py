@@ -609,6 +609,163 @@ def test_cloud_generation_result_never_writes_media(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_canvas_viewport_is_personal_and_does_not_change_shared_history(gateway):
+    client, _, (owner, viewer) = gateway
+    root = '/hotpoor/director/api'
+    initial = {'x': 27, 'y': 39, 'zoom': 0.8}
+    owner_view = {'x': -128, 'y': 240, 'zoom': 1.5}
+    viewer_view = {'x': 93, 'y': -42, 'zoom': 0.5}
+    login(client, owner)
+    project = client.post(root + '/projects', json={
+        'title': 'Shared canvas', 'canvas': {'viewport': initial, 'cards': []},
+    }).json()
+    project_id = project['block_id']
+    path = root + '/projects/' + project_id
+    viewport = path + '/viewport'
+    timeline = root + '/sync/projects/' + project_id + '/timeline'
+    manage = root + '/collaboration/' + project_id
+    assert client.post(manage + '/members', json={'login': viewer['login'], 'role': 'viewer'}).status_code == 200
+    link = client.post(manage + '/links', json={'label': 'Public view', 'expires_at': None}).json()
+    history = client.get(timeline).json()['events']
+    assert client.post(viewport, json=owner_view).status_code == 200
+
+    login(client, viewer)
+    shared = client.get(path).json()
+    assert shared['permission']['role'] == 'viewer'
+    assert shared['body']['canvas']['viewport'] == initial
+    assert client.post(viewport, json=viewer_view).status_code == 200
+    assert client.get(path).json()['body']['canvas']['viewport'] == viewer_view
+    assert client.post(path, json={**shared['body'], 'title': 'Denied'}).status_code == 403
+
+    login(client, owner)
+    body = client.get(path).json()['body']
+    assert body['canvas']['viewport'] == owner_view
+    assert body['revision'] == project['body']['revision']
+    assert client.get(timeline).json()['events'] == history
+    saved = client.post(path, json={**body, 'title': 'Renamed'})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['body']['revision'] == body['revision'] + 1
+    events = client.get(timeline).json()['events']
+    assert len(events) == len(history) + 1
+    edit = next(event for event in events if event['operation'] == 'update')
+    assert [change['path'] for change in edit['changes']] == ['/title']
+
+    client.headers.clear()
+    client.cookies.clear()
+    headers = {'X-Director-Share': link['token']}
+    public = client.get(path, headers=headers).json()['body']
+    assert public['title'] == 'Renamed' and public['canvas']['viewport'] == initial
+    assert client.post(viewport, headers=headers, json=viewer_view).status_code == 403
+
+    login(client, viewer)
+    assert client.get(path).json()['body']['canvas']['viewport'] == viewer_view
+    login(client, owner)
+    assert client.post(manage + '/members/' + viewer['user_id'], json={}).status_code == 200
+    login(client, viewer)
+    assert client.post(viewport, json=initial).status_code == 404
+
+
+@pytest.fixture
+def presentation_frame():
+    # The editing and presentation streams can send their initial frames in either order.
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        def read(socket):
+            frame = reader.submit(socket.receive_json).result(timeout=5)
+            if 'revision' in frame:
+                frame = reader.submit(socket.receive_json).result(timeout=5)
+            return frame
+        yield read
+
+
+def test_presentations_are_live_only_and_end_on_stop_or_disconnect(gateway, presentation_frame):
+    client, _, (owner, viewer) = gateway
+    root = '/hotpoor/director/api'
+    login(client, owner)
+    project = client.post(root + '/projects', json={'title': 'Live camera'}).json()
+    other = client.post(root + '/projects', json={'title': 'Unrelated project'}).json()['block_id']
+    pid = project['block_id']
+    path = root + '/live-editing/' + pid + '?presentation=1'
+    history = root + '/sync/projects/' + pid + '/timeline'
+    events = client.get(history).json()['events']
+    members = root + '/collaboration/' + pid + '/members'
+    assert client.post(members, json={'login': viewer['login'], 'role': 'viewer'}).status_code == 200
+    start = {'type': 'present', 'viewport': {'x': 37, 'y': 91, 'zoom': 0.9}}
+    moved = {'x': 311, 'y': -120, 'zoom': 2}
+    login(client, viewer)
+    with client.websocket_connect(path) as audience:
+        initial = presentation_frame(audience)
+        assert initial['type'] == 'presentations' and initial['presenters'] == [] and not initial['can_present']
+        login(client, owner)
+        with client.websocket_connect(path) as speaker:
+            ready = presentation_frame(speaker)
+            assert ready['can_present'] and ready['self'] != initial['self']
+            speaker.send_json(start)
+            entry, = presentation_frame(audience)['presenters']
+            assert entry['id'] == ready['self'] and entry['viewport'] == start['viewport'] and entry['login']
+            speaker.send_json({'type': 'present', 'viewport': moved})
+            change = presentation_frame(audience)
+            assert change['type'] == 'viewport' and change['id'] == entry['id'] and change['viewport'] == moved
+            with client.websocket_connect(path) as late:
+                joined = presentation_frame(late)
+                assert joined['presenters'] == [dict(entry, viewport=moved)]
+                late.send_json(start)
+                active = presentation_frame(audience)['presenters']
+                assert {p['id'] for p in active} == {entry['id'], joined['self']}
+            assert presentation_frame(audience)['presenters'] == joined['presenters']
+            with client.websocket_connect(root + '/live-editing/' + other + '?presentation=1') as unrelated:
+                assert presentation_frame(unrelated)['presenters'] == []
+            speaker.send_json({'type': 'stop'})
+            assert presentation_frame(audience)['presenters'] == []
+            speaker.send_json(start)
+            assert presentation_frame(audience)['presenters'] == [entry]
+        assert presentation_frame(audience)['presenters'] == []
+    assert client.get(history).json()['events'] == events
+    assert client.get(root + '/projects/' + pid).json()['body'] == project['body']
+    login(client, viewer)
+    assert client.get(root + '/projects/' + pid).json()['body'] == project['body']
+
+
+def test_presentation_access_and_viewport_validation(gateway, presentation_frame):
+    from starlette.websockets import WebSocketDisconnect
+
+    client, _, (owner, viewer) = gateway
+    root = '/hotpoor/director/api'
+    login(client, owner)
+    pid = client.post(root + '/projects', json={'title': 'Presentation permissions'}).json()['block_id']
+    path = root + '/live-editing/' + pid + '?presentation=1'
+    members = root + '/collaboration/' + pid + '/members'
+    assert client.post(members, json={'login': viewer['login'], 'role': 'viewer'}).status_code == 200
+    link = client.post(root + '/collaboration/' + pid + '/links', json={'expires_at': None}).json()['token']
+    view = {'x': 45, 'y': -50, 'zoom': 1}
+    for user, invalid in ((owner, dict(view, zoom=0)), (viewer, view)):
+        login(client, user)
+        with client.websocket_connect(path) as socket:
+            presentation_frame(socket)
+            socket.send_json({'type': 'present', 'viewport': invalid})
+            with pytest.raises(WebSocketDisconnect) as denied:
+                presentation_frame(socket)
+            assert denied.value.code == 1008
+
+    login(client, viewer)
+    with client.websocket_connect(path) as audience:
+        presentation_frame(audience)
+        login(client, owner)
+        assert client.post(members + '/' + viewer['user_id'], json={}).status_code == 200
+        with client.websocket_connect(path) as speaker:
+            presentation_frame(speaker)
+            speaker.send_json({'type': 'present', 'viewport': view})
+            with pytest.raises(WebSocketDisconnect) as revoked:
+                presentation_frame(audience)
+            assert revoked.value.code == 4404
+            client.cookies.clear()
+            with client.websocket_connect(path + '&jobs_version=&share=' + link) as public:
+                assert presentation_frame(public)['type'] == 'jobs'
+                public.send_json({'type': 'present', 'viewport': view})
+                with pytest.raises(WebSocketDisconnect) as denied:
+                    presentation_frame(public)
+                assert denied.value.code == 1008
+
+
 def test_editing_socket_pushes_project_state_and_checks_member_access(gateway):
     from starlette.websockets import WebSocketDisconnect
 

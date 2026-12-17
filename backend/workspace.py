@@ -30,10 +30,40 @@ async def owned(pool, block_id, owner, kind):
 
 
 def finite(value, low, high):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and low <= value <= high
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high and math.isfinite(value)
 
 
-def validate_project(data):
+def valid_viewport(view):
+    return (isinstance(view, dict) and set(view) == {'x', 'y', 'zoom'}
+            and finite(view['x'], -1e7, 1e7) and finite(view['y'], -1e7, 1e7)
+            and finite(view['zoom'], .15, 3))
+
+
+def viewport_id(project_id, user_id):
+    # Keep each personal view on the project shard, outside shared history and sync.
+    key = uuid.uuid5(uuid.NAMESPACE_URL, f'director:viewport:{project_id}:{user_id}').hex
+    return key[:-1] + project_id[-1]
+
+
+async def save_viewport(conn, project_id, user_id, viewport):
+    identifier = viewport_id(project_id, user_id)
+    body = {'kind': 'project_viewport', 'owner_id': user_id, 'project_id': project_id, 'viewport': viewport}
+    await conn.execute(
+        "INSERT INTO entities(block_id,body) VALUES (%s,%s) "
+        "ON CONFLICT (block_id) DO UPDATE SET body=EXCLUDED.body WHERE entities.body <> EXCLUDED.body",
+        (identifier, Jsonb(body)), block_id=identifier)
+
+
+async def personal_viewport(conn, project_id, user_id, default):
+    identifier = viewport_id(project_id, user_id)
+    record = await (await conn.execute(
+        "SELECT body->'viewport' AS viewport FROM entities WHERE block_id=%s "
+        "AND body->>'kind'='project_viewport' AND body->>'owner_id'=%s AND body->>'project_id'=%s",
+        (identifier, user_id, project_id), block_id=identifier)).fetchone()
+    return record['viewport'] if record else default
+
+
+def validate_project(data, *, updating=False):
     if not isinstance(data, dict):
         raise ValueError('项目格式不正确')
     for field, limit in [('title', 160), ('subtitle', 240), ('description', 10000)]:
@@ -48,8 +78,7 @@ def validate_project(data):
     cards = canvas.get('cards') if isinstance(canvas, dict) else None
     if not isinstance(cards, list) or len(cards) > 200:
         raise ValueError('画布最多 200 张卡片')
-    viewport = canvas.get('viewport', {})
-    if not all(finite(viewport.get(k), lo, hi) for k, lo, hi in [('x', -1e7, 1e7), ('y', -1e7, 1e7), ('zoom', .15, 3)]):
+    if ('viewport' in canvas or not updating) and not valid_viewport(canvas.get('viewport')):
         raise ValueError('画布视角不正确')
     seen = set()
     for card in cards:
@@ -177,9 +206,40 @@ class ProjectsHandler(PrivateHandler):
         await save_project(self)
 
 
+class ProjectViewportHandler(PrivateHandler):
+    async def post(self, project_id):
+        view = self.data()
+        if not valid_viewport(view):
+            raise tornado.web.HTTPError(400, reason='画布视角不正确')
+        async with self.projects.connection() as conn:
+            project = await (await conn.execute(
+                "SELECT 1 FROM entities WHERE block_id=%s AND body->>'owner_id'=%s AND body->>'kind'='project'",
+                (project_id, self.owner), block_id=project_id)).fetchone()
+            if not project:
+                raise tornado.web.HTTPError(404)
+            await save_viewport(conn, project_id, self.user['user_id'], view)
+        self.finish({'ok': True})
+
+
+async def project_row(conn, project_id, owner, *, for_update=False):
+    query = "SELECT * FROM entities WHERE block_id=%s AND body->>'owner_id'=%s AND body->>'kind'='project'"
+    if for_update:
+        query += " FOR UPDATE"
+    row = await (await conn.execute(query, (project_id, owner), block_id=project_id)).fetchone()
+    if not row:
+        raise tornado.web.HTTPError(404, reason='内容不存在或无权访问')
+    return row
+
+
 class ProjectHandler(PrivateHandler):
     async def get(self, project_id):
-        self.finish(await owned(self.projects, project_id, self.owner, 'project'))
+        async with self.projects.connection() as conn:
+            project = await project_row(conn, project_id, self.owner)
+            # Anonymous shares use the owner's bridge without an authenticated actor.
+            if not self.settings.get('cloud_user') or self.collaboration_project == project_id:
+                canvas = project['body']['canvas']
+                canvas['viewport'] = await personal_viewport(conn, project_id, self.user['user_id'], canvas['viewport'])
+        self.finish(project)
 
     async def post(self, project_id):
         await save_project(self, project_id)
@@ -188,7 +248,7 @@ class ProjectHandler(PrivateHandler):
 async def save_project(handler, project_id=None):
     data = handler.data()
     try:
-        body = validate_project(data)
+        body = validate_project(data, updating=project_id is not None)
     except ValueError as error:
         raise tornado.web.HTTPError(400, reason=str(error))
     asset_ids = set(body['covers'])
@@ -235,15 +295,25 @@ async def save_project(handler, project_id=None):
     project_id = project_id or uuid.uuid4().hex
     async with handler.projects.connection() as conn:
         if not creating:
-            row = await (await conn.execute("SELECT * FROM entities WHERE block_id=%s AND body->>'owner_id'=%s AND body->>'kind'='project' FOR UPDATE", (project_id, handler.owner), block_id=project_id)).fetchone()
-            if not row:
-                raise tornado.web.HTTPError(404)
+            row = await project_row(conn, project_id, handler.owner, for_update=True)
             if data.get('revision') != row['body'].get('revision', 1):
                 raise tornado.web.HTTPError(409, reason='此项目已在其他窗口更新，请导出草稿后重新打开')
             from backend.editing import check_locks
             await check_locks(conn, handler, project_id, row['body'], body)
-            body['revision'] = row['body'].get('revision', 1) + 1
-            row = await (await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s RETURNING *', (Jsonb(body), project_id), block_id=project_id)).fetchone()
+            # Older clients send the view in full saves. Never copy it to the shared project.
+            view = body['canvas'].get('viewport')
+            default = row['body']['canvas']['viewport']
+            body['canvas']['viewport'] = default
+            user_id = handler.user['user_id']
+            if view is not None:
+                await save_viewport(conn, project_id, user_id, view)
+            else:
+                view = await personal_viewport(conn, project_id, user_id, default)
+            body['revision'] = row['body'].get('revision', 1)
+            if body != row['body']:
+                body['revision'] += 1
+                row = await (await conn.execute('UPDATE entities SET body=%s WHERE block_id=%s RETURNING *', (Jsonb(body), project_id), block_id=project_id)).fetchone()
+            row['body']['canvas']['viewport'] = view
         else:
             body['revision'] = 1
             row = await (await conn.execute('INSERT INTO entities(block_id,body) VALUES (%s,%s) RETURNING *', (project_id, Jsonb(body)), block_id=project_id)).fetchone()
@@ -437,6 +507,7 @@ def workspace_routes():
         (r'/api/projects/([0-9a-f]{32})/resources/report', ManagementReportHandler),
         (r'/api/projects/([0-9a-f]{32})/models', ModelsHandler),
         (r'/api/settings/comfyui', ComfySettingsHandler), (r'/api/settings/comfyui/test', ComfyTestHandler),
+        (r'/api/projects/([0-9a-f]{32})/viewport', ProjectViewportHandler),
         (r'/api/projects/([0-9a-f]{32})/editing', EditingHandler),
         (r'/api/live-editing/([0-9a-f]{32})', socket_class()),
         (r'/api/projects', ProjectsHandler), (r'/api/projects/([0-9a-f]{32})', ProjectHandler),

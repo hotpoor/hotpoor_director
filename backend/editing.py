@@ -84,6 +84,7 @@ def socket_class():
 
     class EditingSocket(tornado.websocket.WebSocketHandler, BaseHandler):
         task = None
+        presentation = None
 
         async def prepare(self):
             super().prepare()
@@ -91,36 +92,54 @@ def socket_class():
             if not user or self.settings.get('cloud_user'):
                 raise tornado.web.HTTPError(401)
             self.owner = user['user_id']
+            self.login = user['login']
             self.events = self.settings['entities'].editing
             await self.events.snapshot(self.path_args[0], self.owner)
 
         def open(self, project_id):
+            if self.get_query_argument('presentation', None) == '1':
+                self.presentation = self.events.presentation(project_id, self.login, True, self.check_session)
             self.task = asyncio.create_task(self.send_states(project_id))
+
+        async def check_session(self):
+            user = await self.session_user()
+            if not user or user['user_id'] != self.owner:
+                raise tornado.web.HTTPError(401)
+            return True
 
         async def send_states(self, project_id):
             try:
                 job_version = self.get_query_argument('jobs_version', None)
-                async with aclosing(self.events.states(project_id, self.owner, job_version)) as states:
+                async with aclosing(self.events.states(
+                    project_id, self.owner, job_version, presentation=self.presentation
+                )) as states:
                     async for state in states:
-                        user = await self.session_user()
-                        if not user or user['user_id'] != self.owner:
-                            self.close(4401)
-                            return
+                        if state.get('type') not in ('presentations', 'viewport'):
+                            await self.check_session()
                         await self.write_message(state)
                 self.close(1001)
             except tornado.websocket.WebSocketClosedError:
                 pass
-            except tornado.web.HTTPError:
-                self.close(4404)
+            except tornado.web.HTTPError as error:
+                self.close(4401 if error.status_code == 401 else 4404)
             except Exception:
                 logger.exception('Director editing socket disconnected')
                 self.close(1011)
 
-        def on_message(self, message):
-            self.close(1008)
+        async def on_message(self, message):
+            try:
+                if self.presentation is None or not await self.presentation.receive(message):
+                    self.close(1008)
+            except tornado.web.HTTPError as error:
+                self.close(4401 if error.status_code == 401 else 4404)
+            except Exception:
+                logger.exception('Director presentation receive failed')
+                self.close(1011)
 
         def on_close(self):
             if self.task is not None:
                 self.task.cancel()
+            if self.presentation is not None:
+                self.presentation.close()
 
     return EditingSocket

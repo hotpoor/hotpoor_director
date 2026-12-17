@@ -130,6 +130,25 @@ body.studio-active{overflow:hidden}body.studio-active>header,body.studio-active>
 }
 #studio .canvas-menu button:enabled:is(:hover,:focus-visible) { background:#414141; color:white; outline-offset:-2px; }
 .canvas-menu svg { width:16px; height:16px; stroke:currentColor; stroke-width:1.25; stroke-linejoin:round; fill:none; }
+#presentation-menu { --menu-width:min(236px, 100vw - 16px); }
+#studio #presentation-button[data-mode="present"] { background:#392523; color:#ffc6b9; border-color:#75453d; }
+#studio #presentation-button[data-mode="follow"] { background:#1c3432; color:#ace4dc; border-color:#396b64; }
+#presentation-button[data-mode]::before {
+  content:""; display:inline-block; width:6px; height:6px; margin:0 6px 2px 0;
+  border-radius:50%; background:currentColor;
+}
+#presenters-heading { margin:3px 6px 0; border-top:1px solid #444; padding:8px 4px 4px; color:#aaa; font-size:11px; }
+#presenters:empty::before { content:"暂无演示者"; display:block; color:#aaa; font-size:12px; padding:6px 10px 10px; }
+#presenters button span { overflow:hidden; text-overflow:ellipsis; }
+#presenters [aria-checked=true]::after { content:"✓"; color:#ace4dc; margin-left:auto; }
+#presentation-ended {
+  position:fixed; bottom:58px; left:50%; transform:translateX(-50%); z-index:4;
+  display:flex; align-items:center; gap:8px; padding:6px 8px 6px 14px; border:1px solid #505050;
+  color:#eee; background:#242424; border-radius:6px; box-shadow:0 6px 18px #0008;
+  font-size:12px; width:max-content; max-width:calc(100vw - 16px);
+}
+#studio #presentation-ended button { font-size:12px; padding:5px 8px; color:#eee; }
+#studio #dismiss-view { border:none; }
 @supports not selector(:popover-open) {
   .canvas-toolbar [popovertarget] { display:none; }
   .canvas-menu { display:contents; }

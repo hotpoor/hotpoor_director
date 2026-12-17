@@ -13,6 +13,7 @@
     .edit-locked{outline:1px solid #bd9565}.edit-locked>.edit-lock-badge{background:#48351f;color:#ffdcab}
   `;document.head.append(style);
   const project=()=>studio.currentProject();
+  const presentation=window.directorPresentation(studio,()=>socket);
   const editable=()=>project()&&!window.directorPublicShare&&(!project().permission||['owner','editor','admin'].includes(project().permission.role));
   const resource=target=>{const el=target?.closest?.('.generation-card[data-card],.timeline-panel');return el?.dataset.editResource||(el?.dataset.card?'card:'+el.dataset.card:null);};
   const mine=key=>held.has(key)&&leases[key]?.client===client&&leases[key].expires>Date.now()/1000+2;
@@ -138,6 +139,7 @@
     url.protocol=location.protocol==='https:'?'wss:':'ws:';
     url.searchParams.set('jobs_version',jobsVersion);
     if(window.directorPublicShare)url.searchParams.set('share',window.directorPublicShare);
+    if(!window.directorPublicShare)url.searchParams.set('presentation','1');
     const connection=new WebSocket(url);
     socket=connection;
     connection.onopen=()=>{
@@ -149,6 +151,7 @@
       if(socket!==connection||!active(id))return;
       let data;
       try{data=JSON.parse(event.data);}catch{return;}
+      if(data.type==='presentations'||data.type==='viewport'){presentation.receive(data);return;}
       if(data.type==='jobs'){
         if(!data.history&&data.previous!==jobsVersion){jobsVersion='';connection.close();return;}
         studio.receiveJobHistory(data);
@@ -165,6 +168,7 @@
     };
     connection.onclose=event=>{
       if(socket!==connection)return;
+      presentation.disconnect(true);
       socket=null;online=false;clearTimeout(renewTimer);renewTimer=null;
       if(!active(id))return;
       if(event.code===4401||event.code===4404){label.textContent='协作暂停 · 请重新打开画布';return;}
@@ -174,6 +178,7 @@
     };
   }
   function reset(){
+    presentation.disconnect(false);
     for(const timer of [reconnectTimer,renewTimer,syncTimer])clearTimeout(timer);
     reconnectTimer=renewTimer=syncTimer=null;
     const previous=socket;

@@ -12,12 +12,12 @@
   let reorderAvailable=false, queueMoving=false, queueDrag=null;
   let elapsedTicker = null, wireDrag = null, keyboardPort = null;
   let dialogCovers = [], editing = false, uploading = false, importing = false, drag = null;
-  async function request(path, body) {
+  async function request(path, body, keepalive=false) {
     const headers = {};
     if(window.directorEditing)headers['X-Director-Client']=window.directorEditing.client;
     if (body !== undefined) headers['X-XSRFToken'] = decodeURIComponent(document.cookie.split('; ').find(x => x.startsWith('_xsrf='))?.slice(6) || '');
     if (body !== undefined && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
-    const response = await fetch(path, {method:body === undefined ? 'GET':'POST', headers, body:body === undefined ? undefined:body instanceof FormData ? body:JSON.stringify(body)});
+    const response = await fetch(path, {method:body === undefined ? 'GET':'POST', headers, keepalive, body:body === undefined ? undefined:body instanceof FormData ? body:JSON.stringify(body)});
     if (!response.ok) {
       const data = await response.json().catch(() => null);
       const message = [data?.error, data?.detail].find(value => typeof value === 'string' && value.trim());
@@ -43,7 +43,7 @@
   for (const trigger of document.querySelectorAll('.canvas-toolbar [popovertarget]')) {
     const menu = trigger.popoverTargetElement;
     if (!menu) continue;
-    const items = () => [...menu.querySelectorAll('button:not([hidden]):enabled')];
+    const items = () => [...menu.querySelectorAll('button:enabled')].filter(button=>!button.closest('[hidden]'));
     const close = () => menu.hidePopover();
     menu.addEventListener('beforetoggle', event => {
       const open = event.newState === 'open';
@@ -110,7 +110,11 @@
     state.saving = (async()=>{
       let proposed=snapshot, ancestor=base;
       for(let attempt=0;attempt<4;attempt++){
-        try{return await request('/api/projects/'+projectId,proposed);}
+        try{
+          // A lock claim or an autosave can run mid-gesture. Never include a private view.
+          const {viewport, ...canvas}=proposed.canvas;
+          return await request('/api/projects/'+projectId,{...proposed,canvas});
+        }
         catch(error){
           if(error.status!==409||attempt===3)throw error;
           const remote=await request('/api/projects/'+projectId);
@@ -167,6 +171,8 @@
   async function dashboard() {
     if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');
     await save();
+    await viewWriter?.flush();
+    viewWriter=null;
     cancelBoxImport();
     resetGenerationChat();
     state.project = null;
@@ -186,6 +192,7 @@
   async function openProject(id) {
     if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');
     await save();
+    await viewWriter?.flush();
     const project = await request('/api/projects/' + id);
     let modelError;
     if (window.directorCloud && !window.directorPublicShare) {
@@ -197,6 +204,7 @@
     }
     resetGenerationChat();
     generationFeedback.clear();
+    viewWriter=window.directorPublicShare?null:viewportWriter(project);
     state.project = project; state.base = structuredClone(project.body); state.version = 0; state.saved = 0; state.conflict = false; state.history = []; state.jobHistoryReady = false; reorderAvailable=false;spending.close();$('#spending-notice').textContent='';
     updateProjectUrl(project.block_id);
     copyProjectId.title = project.block_id;
@@ -284,6 +292,46 @@
       if(!spec.aliyun_all_in_one&&current.duration===-1&&card.mode!=='edit')current.duration=spec.default_duration;
     }
     return card.drafts[card.mode] = current;
+  }
+  // Keep personal navigation independent of the content save/merge queue.
+  let viewWriter=null;
+  function viewportWriter(project) {
+    let saved={...project.body.canvas.viewport}, pending=null, writing=null, timer=null;
+    function schedule(dragging=false) {
+      clearTimeout(timer);
+      const {x,y,zoom}=project.body.canvas.viewport;
+      pending={x,y,zoom};
+      window.dispatchEvent(new Event('director-view-moved'));
+      if(!dragging)timer=setTimeout(flush,400);
+    }
+    async function flush() {
+      clearTimeout(timer);
+      const view=pending;
+      if(writing){
+        await writing;
+        // A newer gesture owns its own timer. Do not drain it mid-drag.
+        if(view!==pending)return;
+        return flush();
+      }
+      pending=null;
+      if(!view||window.directorLiveMerge.same(view,saved))return;
+      writing=request('/api/projects/'+project.block_id+'/viewport',view,true)
+        .then(()=>{saved=view;})
+        .catch(error=>{
+          if(project!==state.project||pending)return;
+          pending=view;
+          tell('个人视角未保存 · '+error.message);
+          if(!error.status||error.status>=500)timer=setTimeout(flush,5000);
+        }).finally(()=>{writing=null;});
+      await writing;
+    }
+    return {schedule,flush};
+  }
+  window.addEventListener('pagehide',()=>viewWriter?.flush());
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)viewWriter?.flush();});
+  function moveViewport(dragging=false) {
+    transform();
+    viewWriter?.schedule(dragging);
   }
   function transform() {
     const {x,y,zoom} = state.project.body.canvas.viewport;
@@ -732,7 +780,7 @@
       const asset=await uploadMedia(new File([blob],`frame-${last?'last':seconds+'s'}.png`,{type:'image/png'}));
       if(state.project!==project)throw Error('项目已切换，已停止添加帧');
       const card={id:uid(),type:'asset',mode:'media',asset_id:asset.id,name:asset.name,mime:asset.mime,size:asset.size,x:Math.max(...cards().map(c=>c.x+c.w))+80,y:source.y,w:420,h:360};
-      cards().push(card);renderCanvas();const v=project.body.canvas.viewport;v.x=40-card.x*v.zoom;v.y=40-card.y*v.zoom;transform();changed();await save();tell('已提取为图片素材卡片，可连线用于下一次生成');
+      cards().push(card);renderCanvas();const v=project.body.canvas.viewport;v.x=40-card.x*v.zoom;v.y=40-card.y*v.zoom;moveViewport();changed();await save();tell('已提取为图片素材卡片，可连线用于下一次生成');
     }catch(error){tell(error.name==='SecurityError'?'云存储未允许跨域提帧，请为视频域名配置当前网站的跨域读取权限。':error.message);}
     finally{video.pause();video.removeAttribute('src');video.load();importing=false;button.disabled=false;}
   }
@@ -1139,7 +1187,7 @@
   $('#queue-items').onclick=async event=>{
     const button=event.target.closest('button');if(!button||button.disabled)return;
     if(button.dataset.locateCard){const card=cardById(button.dataset.locateCard);if(!card)return;const v=state.project.body.canvas.viewport;
-      v.zoom=Math.min(1,Math.max(.15,($('#canvas').clientWidth-60)/card.w,0));v.x=30-card.x*v.zoom;v.y=30-card.y*v.zoom;transform();changed();return;}
+      v.zoom=Math.min(1,Math.max(.15,($('#canvas').clientWidth-60)/card.w,0));v.x=30-card.x*v.zoom;v.y=30-card.y*v.zoom;moveViewport();return;}
     if(button.dataset.queueStop){const id=button.dataset.queueStop;if(stoppingJobs.has(id))return;stoppingJobs.add(id);renderQueue();
       try{await request('/api/generations/'+id+'/cancel',{});}catch(error){tell(error.message);}finally{stoppingJobs.delete(id);renderQueue();}return;}
     const id=button.dataset.queueUp||button.dataset.queueDown,order=pendingQueue(),index=order.indexOf(id);
@@ -1186,7 +1234,7 @@
     const card={id:uid(),chat_id:id,name:'评论区',type:'chat',mode:'chat',x:(50-v.x)/v.zoom,y:(40-v.y)/v.zoom,w:560,h:Math.max(520,Math.min(820,($('#canvas').clientHeight-60)/v.zoom))};
     if(cards().length)card.x=Math.max(...cards().map(c=>c.x+c.w))+80;
     cards().push(card);renderCanvas();changed();await save();
-    v.x=40-card.x*v.zoom;v.y=30-card.y*v.zoom;transform();changed();
+    v.x=40-card.x*v.zoom;v.y=30-card.y*v.zoom;moveViewport();
   }
   function addCard(type) {
     if(cards().length>=200){tell('当前画布最多 200 张卡片');return;}
@@ -1206,7 +1254,7 @@
     const card={id:uid(),type,mode:'text',x,y,w,h,drafts:{},pins:[],pinLimit:2};
     const zoom=Math.max(.15,Math.min(viewport.zoom,(width-48)/w,(height-48)/h));
     Object.assign(viewport,{zoom,x:width/2-(x+w/2)*zoom,y:height/2-centerY*zoom});
-    cards().push(card);renderCanvas();changed();
+    cards().push(card);renderCanvas();viewWriter?.schedule();changed();
   }
   for(const type of ['select','focusout','keyup','pointerup','input'])$('#canvas-world').addEventListener(type,rememberPromptSelection,true);
   $('#canvas-world').addEventListener('pointerdown',event=>{
@@ -1449,7 +1497,13 @@
   $('#canvas').onpointermove=event=>{
     if(wireDrag){const v=state.project.body.canvas.viewport,r=$('#canvas').getBoundingClientRect();wireDrag.x=(event.clientX-r.left-v.x)/v.zoom;wireDrag.y=(event.clientY-r.top-v.y)/v.zoom;renderConnections();return;}
     if(!drag)return;const v=state.project.body.canvas.viewport,dx=(event.clientX-drag.px)/v.zoom,dy=(event.clientY-drag.py)/v.zoom,o=drag.original,c=drag.card;
-    if(!c){v.x=o.x+event.clientX-drag.px;v.y=o.y+event.clientY-drag.py;transform();return;}
+    if(!c){
+      if(!drag.moved&&event.clientX===drag.px&&event.clientY===drag.py)return;
+      drag.moved=true;
+      v.x=o.x+event.clientX-drag.px;v.y=o.y+event.clientY-drag.py;
+      moveViewport(true);
+      return;
+    }
     if(!drag.dir){c.x=o.x+dx;c.y=o.y+dy;}else{
       if(drag.dir.includes('e'))c.w=Math.max(380,Math.min(3000,o.w+dx));
       if(drag.dir.includes('s'))c.h=Math.max(c.type==='asset'?200:520,Math.min(4000,o.h+dy));
@@ -1457,7 +1511,14 @@
       if(drag.dir.includes('n')){c.h=Math.max(c.type==='asset'?200:520,Math.min(4000,o.h-dy));c.y=o.y+o.h-c.h;}
     }position(c,drag.el);renderConnections();
   };
-  function finishDrag(){if(drag){if(drag.el)drag.el.style.zIndex='';drag=null;changed();}}
+  function finishDrag(){
+    if(!drag)return;
+    const {card,el,moved}=drag;
+    if(el)el.style.zIndex='';
+    drag=null;
+    if(card)changed();
+    else if(moved)viewWriter?.schedule();
+  }
   $('#canvas').onpointerup=event=>{
     if(wireDrag){const port=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-port]'),start=wireDrag;wireDrag=null;
       if(port&&port.dataset.port!==start.side){const other=port.closest('[data-card]').dataset.card;connectCards(start.side==='output'?start.id:other,start.side==='output'?other:start.id);}
@@ -1496,7 +1557,7 @@
     }
     catch{tell('缩放灵敏度已生效，但当前浏览器无法保存设置。');}
   };
-  function zoom(factor,px,py){const v=state.project.body.canvas.viewport,old=v.zoom;v.zoom=Math.max(.15,Math.min(3,old*factor));v.x=px-(px-v.x)*v.zoom/old;v.y=py-(py-v.y)*v.zoom/old;transform();changed();}
+  function zoom(factor,px,py){const v=state.project.body.canvas.viewport,old=v.zoom;v.zoom=Math.max(.15,Math.min(3,old*factor));v.x=px-(px-v.x)*v.zoom/old;v.y=py-(py-v.y)*v.zoom/old;moveViewport();}
   $('#canvas').addEventListener('wheel',event=>{
     if(!state.project)return;
     if(boxImport?.phase==='drawing'){event.preventDefault();return;}
@@ -1515,12 +1576,12 @@
     const v=state.project.body.canvas.viewport;
     v.x-=event.deltaX*(event.deltaMode===2?canvas.clientWidth:unit);
     v.y-=event.deltaY*unit;
-    transform();changed();
+    moveViewport();
   },{passive:false});
   $('#zoom-in').onclick=()=>zoom(1.2,$('#canvas').clientWidth/2,$('#canvas').clientHeight/2);
   $('#zoom-out').onclick=()=>zoom(1/1.2,$('#canvas').clientWidth/2,$('#canvas').clientHeight/2);
   $('#zoom-reset').onclick=()=>zoom(1/state.project.body.canvas.viewport.zoom,$('#canvas').clientWidth/2,$('#canvas').clientHeight/2);
-  $('#fit-cards').onclick=()=>{if(!cards().length)return;const minX=Math.min(...cards().map(c=>c.x)),minY=Math.min(...cards().map(c=>c.y)),maxX=Math.max(...cards().map(c=>c.x+c.w)),maxY=Math.max(...cards().map(c=>c.y+c.h));const z=Math.max(.15,Math.min(1,($('#canvas').clientWidth-100)/(maxX-minX),($('#canvas').clientHeight-80)/(maxY-minY)));Object.assign(state.project.body.canvas.viewport,{zoom:z,x:50-minX*z,y:40-minY*z});transform();changed();};
+  $('#fit-cards').onclick=()=>{if(!cards().length)return;const minX=Math.min(...cards().map(c=>c.x)),minY=Math.min(...cards().map(c=>c.y)),maxX=Math.max(...cards().map(c=>c.x+c.w)),maxY=Math.max(...cards().map(c=>c.y+c.h));const z=Math.max(.15,Math.min(1,($('#canvas').clientWidth-100)/(maxX-minX),($('#canvas').clientHeight-80)/(maxY-minY)));Object.assign(state.project.body.canvas.viewport,{zoom:z,x:50-minX*z,y:40-minY*z});moveViewport();};
   $('#export-draft').onclick=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(state.project,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=state.project.block_id+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
   $('#new-project').onclick=()=>openDialog();$('#edit-project').onclick=()=>openDialog(true);
   $('#studio-message').onclick=()=>tell('');
@@ -1552,7 +1613,7 @@
         const card={id:uid(),type:'asset',mode:'media',asset_id:asset.id,...(cloud?{storage:'cloud',url:asset.url,provider:asset.provider}:{}),name:asset.name,mime:asset.mime,size:asset.size,x:x+(i%3)*500,y:y+Math.floor(i/3)*400,w:420,h:asset.mime.startsWith('audio/')?240:360};
         cards().push(card);const el=document.createElement('article');el.className='generation-card';el.dataset.card=card.id;$('#canvas-world').append(el);renderCard(card);changed();$('#canvas-empty').hidden=true;
       }
-      if(!point){v.x=40-x*v.zoom;v.y=40-y*v.zoom;transform();changed();}
+      if(!point){v.x=40-x*v.zoom;v.y=40-y*v.zoom;moveViewport();}
       tell('');await save();
     }catch(error){tell(error.message);}
     finally{importing=false;$('#add-assets').disabled=false;$('#asset-upload').value='';}
@@ -2258,7 +2319,7 @@
       await window.directorDialogs.alert(failure,{title:'生成失败'});
     }
   };
-  $('#studio-logout').onclick=async()=>{try{if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');await save();await request('/api/logout',{});location.reload();}catch(e){tell(e.message);}};
+  $('#studio-logout').onclick=async()=>{try{if(importing||window.directorComments?.busy())throw Error('请等待素材上传或评论发送完成');await save();await viewWriter?.flush();await request('/api/logout',{});location.reload();}catch(e){tell(e.message);}};
   window.addEventListener('beforeunload',event=>{if(importing||uploading||window.directorComments?.busy()||state.version!==state.saved){event.preventDefault();event.returnValue='';}});
   function modelPath(project) {
     return window.directorCloud && project && !window.directorPublicShare
@@ -2271,6 +2332,11 @@
     state.modelError = data.model_error;
   }
   window.directorStudio={
+    showViewport(view,keep=false){
+      Object.assign(state.project.body.canvas.viewport,view);
+      transform();
+      if(keep)viewWriter?.schedule();
+    },
     addSpeechAsset:async(asset,projectId)=>{
       if(!state.project||state.project.block_id!==projectId)throw Error('项目已切换，请回到原项目添加配音');
       if(cards().some(c=>c.type==='asset'&&c.asset_id===asset.id))return;
