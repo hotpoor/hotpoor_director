@@ -10,7 +10,7 @@ VERSION = 1
 ID = re.compile(r'^[0-9a-f]{32}$')
 KINDS = {'project', 'asset', 'cloud_upload', 'generation', 'chat', 'chat_pack'}
 PRIVATE = {'credential_owner', 'created_by', 'imported', 'owner_id', 'filename', 'comfy_url', 'prompt_id', 'provider_task_id', 'key_id',
-           'remote_task_id', 'profile_id', 'profile_fingerprint', 'storage_owner', 'canvas_credentials', 'generation_worker', 'key', 'expires_at', 'cloud_versions', 'revision', 'archived'}
+           'remote_task_id', 'kling_draft_id', 'profile_id', 'profile_fingerprint', 'storage_owner', 'canvas_credentials', 'generation_worker', 'key', 'expires_at', 'cloud_versions', 'revision', 'archived'}
 IDENTITIES = {'id', 'block_id', 'project_id', 'card_id', 'clip_id', 'asset_id', 'chat_id', 'job_id',
               'pack_id', 'prev_block_id', 'next_block_id', 'first_pack_id', 'last_pack_id',
               'head_id', 'tail_id', 'prev_id', 'next_id', 'head_block_id', 'tail_block_id', 'source', 'target', 'selected', 'request_id'}
@@ -76,7 +76,16 @@ def portable(body, strict=True):
     result = copy.deepcopy(body)
     for k in PRIVATE:
         result.pop(k, None)
+    if result.get('kind') == 'project':
+        for card in result.get('canvas', {}).get('cards', []):
+            drafts = card.get('drafts') if isinstance(card, dict) else None
+            if isinstance(drafts, dict):
+                for draft in drafts.values():
+                    if isinstance(draft, dict):
+                        draft.pop('source_task_id', None)
     if result.get('kind') == 'generation':
+        if isinstance(result.get('params'), dict):
+            result['params'].pop('source_task_id', None)
         if strict and result.get('status') not in ('completed', 'failed', 'cancelled'):
             raise ValueError('请等待生成任务完成或取消后再同步')
         result['outputs'] = [{k: v for k, v in o.items() if k in ('mime', 'remote_url', 'sha256', 'size')}

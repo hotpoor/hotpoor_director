@@ -87,7 +87,7 @@ def validate_project(data, *, updating=False):
         seen.add(card['id'])
         if not isinstance(card.get('title', ''), str) or len(card.get('title', '')) > 160:
             raise ValueError('卡片名称最多 160 个字符')
-        if card.get('type') not in ('image', 'video', 'asset', 'chat') or card.get('mode') not in (('chat',) if card.get('type') == 'chat' else ('media',) if card.get('type') == 'asset' else ('text', 'image', 'reference','edit','series')):
+        if card.get('type') not in ('image', 'video', 'audio', 'asset', 'chat') or card.get('mode') not in (('chat',) if card.get('type') == 'chat' else ('media',) if card.get('type') == 'asset' else ('text', 'image', 'reference','edit','series')):
             raise ValueError('卡片模式不正确')
         if 'generation_chat' in card and (not isinstance(card['generation_chat'], bool) or card['type'] not in ('image', 'video')):
             raise ValueError('生成聊天卡片格式不正确')

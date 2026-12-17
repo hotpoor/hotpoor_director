@@ -17,7 +17,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
 import tornado.web
 
 from backend.inference_models import BY_ID, PROVIDER
-from backend import aliyun_video, kling_native
+from backend import aliyun_video, extra_video, kling_native, seed_audio, vendor_images
 from backend.workspace import PrivateHandler, owned, ID
 from backend.cloud_storage import TTL, StorageError, StorageProfileChanged
 from backend.billing import reported_cost, job_cost, log_charges
@@ -79,11 +79,19 @@ def save_key(config,key):
 
 
 def model_inventory(models):
-    registry={m['remote_model']:m for m in BY_ID.values()};result=[]
+    registry = {m['remote_model']: m for m in BY_ID.values()}
+    result = []
     for item in models or []:
-        name=item['id'];known=registry.get(name)
-        kind=known['type'] if known else 'video' if item.get('type')=='video' else 'image' if item.get('type')=='image' or 'image' in name or 'seedream' in name else None
-        if kind:result.append({'id':name,'type':kind,'integrated':known is not None,'name':known['name'] if known else name})
+        model_id = item['id']
+        known = registry.get(model_id)
+        kind = item.get('type')
+        if known:
+            kind = known['type']
+        elif kind not in ('video', 'audio') and any(marker in model_id.lower() for marker in ('image', 'seedream', 'nano-banana')):
+            kind = 'image'
+        if kind in ('image', 'video', 'audio'):
+            result.append({'id': model_id, 'type': kind, 'integrated': known is not None,
+                           'name': known['name'] if known else model_id})
     return result
 
 
@@ -102,7 +110,7 @@ async def discover_models(key):
         if isinstance(item,dict) and isinstance(item.get('id'),str) and re.fullmatch(r'[a-zA-Z0-9_.:/-]{1,200}',item['id']):
             known = BY_ID.get('si:'+item['id'])
             remote_type = item.get('type')
-            entry = {'id':item['id'], 'type':known['type'] if known else remote_type if remote_type in ('image','video','llm') else None}
+            entry = {'id':item['id'], 'type':known['type'] if known else remote_type if remote_type in ('image','video','audio','llm') else None}
             if entry['type'] == 'llm':
                 for field in ('context_window', 'context_length', 'max_input_tokens', 'max_output_tokens'):
                     limit = item.get(field)
@@ -209,12 +217,15 @@ async def api(key, path, data=None, *, wan_allowlist=False):
         headers['X-DashScope-Async'] = 'enable'
     if wan_allowlist:
         headers['X-DashScope-DataInspection'] = '{"input":"disable","output":"disable"}'
+    timeout = 300 if data is not None else 45
+    if path == seed_audio.SUBMIT_PATH or (isinstance(data, dict) and str(data.get('model')).startswith('MiniMax-H3-Image')):
+        timeout = 620
     try:
         response = await AsyncHTTPClient().fetch(HTTPRequest(BASE_URL + path,
             method='GET' if data is None else 'POST',
             headers=headers,
             body=None if data is None else json.dumps(data), connect_timeout=20,
-            request_timeout=300 if data is not None else 45, follow_redirects=False))
+            request_timeout=timeout, follow_redirects=False))
     except HTTPClientError as error:
         response = error.response
         body = getattr(response, 'body', None)
@@ -234,6 +245,7 @@ async def api(key, path, data=None, *, wan_allowlist=False):
                 raise ContextLengthExceeded('service-inference：所选模型的上下文过长')
             raise ProviderError('service-inference：'+provider_error_message(200, result, response.headers, key))
         if path.startswith(('/text-to-video/kling-', '/image-to-video/kling-', '/omni-video/kling-',
+                            '/motion-control/kling-', '/draft-to-video/kling-',
                             '/image-generation/kling-', '/tasks?')) and result.get('code') != 0:
             code = result.get('code')
             status = kling_native.ERROR_STATUS.get(code, 200) if isinstance(code, int) else 200
@@ -248,6 +260,9 @@ async def api(key, path, data=None, *, wan_allowlist=False):
 
 
 async def query_generation_task(key, model, task_id):
+    if model.get('native_api') == 'minimax':
+        response = await api(key, extra_video.query_path(task_id))
+        return {**response, 'task': extra_video.task_response(response, task_id)}
     if model.get('native_api') == 'kling':
         response = await api(key, kling_native.query_path(task_id))
         return {'task': kling_native.task_response(response, task_id)}
@@ -397,8 +412,7 @@ class InferenceCostImportHandler(PrivateHandler):
             model = BY_ID.get(body.get('model'))
             if not model:
                 continue
-            identifier = body.get('remote_task_id') if body.get('type') == 'video' else body.get('remote_request_id')
-            cost = charges.get((identifier, model['remote_model']))
+            cost = charges.match(model['remote_model'], body.get('remote_task_id'), body.get('remote_request_id'))
             if cost:
                 await self.settings['inference_manager'].update(row['block_id'], cost=cost, cost_checked_at=checked_at)
                 matched += 1
@@ -448,11 +462,17 @@ def payload_for(model, mode, data):
     draft = data.get('draft', False)
     if not isinstance(draft, bool) or (draft and not model.get('draft_final_resolutions')):
         raise ValueError('此模型不支持该样片设置')
-    prompt = data.get('prompt')
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000:
-        raise ValueError('请填写提示词（最多 12000 字符）')
     if mode not in model['modes']:
         raise ValueError('模型不支持此模式')
+    if model.get('native_api') == 'seed-audio':
+        return seed_audio.payload(model, mode, data, urls)
+    if model.get('video_api') == 'h3':
+        return extra_video.payload(model, mode, data)
+    prompt = data.get('prompt', '')
+    if not isinstance(prompt, str) or (not prompt.strip() and not model.get('kling_motion')) or len(prompt) > 12000:
+        raise ValueError('请填写提示词（最多 12000 字符）')
+    if model.get('image_api') in ('gemini', 'minimax'):
+        return vendor_images.payload(model, mode, data, urls)
     if model.get('native_api') == 'kling':
         return kling_native.payload(model, mode, data)
     if model.get('native_api') == 'aliyun-video':
@@ -862,7 +882,10 @@ class InferenceManager:
                     else:
                         raw = await download_memory(url, progress=received)
                 if not raw or len(raw) > MAX_OUTPUT: raise ValueError('生成文件大小异常')
-                mime = 'video/mp4' if body['type'] == 'video' else 'image/png' if raw.startswith(b'\x89PNG') else 'image/webp' if raw.startswith(b'RIFF') and raw[8:12] == b'WEBP' else 'image/jpeg'
+                if body['type'] == 'audio':
+                    mime = 'audio/wav' if body['params'].get('output_format') == 'wav' else 'audio/mpeg'
+                else:
+                    mime = 'video/mp4' if body['type'] == 'video' else 'image/png' if raw.startswith(b'\x89PNG') else 'image/webp' if raw.startswith(b'RIFF') and raw[8:12] == b'WEBP' else 'image/jpeg'
                 if body.get('storage_profile_id'):
                     body['_output_phase'] = 'uploading_output'
                     uploaded = await store_generated(storage_config, self.pool, body, raw, mime, f'{job_id}-{index}', phase)
@@ -882,6 +905,10 @@ class InferenceManager:
             raise ValueError('任务没有返回有效生成文件')
         model = BY_ID.get(body.get('model'), {})
         default_extension = 'mp4' if body['type'] == 'video' else 'png' if model.get('native_api') == 'kling' else 'jpg'
+        if body['type'] == 'audio':
+            default_extension = 'wav' if body['params'].get('output_format') == 'wav' else 'mp3'
+        elif body['type'] == 'image' and body.get('params', {}).get('output_format') in ('png', 'webp'):
+            default_extension = body['params']['output_format']
         for index, output in enumerate(outputs):
             extension = default_extension
             if isinstance(output,dict) and output.get('output_format') in ('png', 'webp'):
@@ -903,7 +930,8 @@ class InferenceManager:
             else:
                 url = output.get('url') if isinstance(output,dict) else output
                 await download(url,path)
-            result.append({'filename':filename,'mime':'video/mp4' if extension=='mp4' else 'image/'+('jpeg' if extension=='jpg' else extension)})
+            mime = {'mp4':'video/mp4', 'wav':'audio/wav', 'mp3':'audio/mpeg', 'jpg':'image/jpeg'}.get(extension, 'image/'+extension)
+            result.append({'filename':filename,'mime':mime})
         return result
 
     async def archive_cloud_outputs(self, job_id, body, outputs, sources, usage, received_at):
@@ -1007,7 +1035,8 @@ class InferenceManager:
             key = load_key(self.config,body.get('credential_id','legacy'))
             if not key:
                 raise ProviderError('请先配置 service-inference API Key')
-            if self.config.get('cloud_mode') and not body.get('storage_profile_id'):
+            model = BY_ID[body['model']]
+            if self.config.get('cloud_mode') and not body.get('storage_profile_id') and model.get('output_type') != 'text':
                 from backend.cloud_storage import load, active_id, fingerprint
                 storage = load(self.config); profile_id = active_id(storage)
                 profile = storage['profiles'].get(profile_id)
@@ -1017,9 +1046,10 @@ class InferenceManager:
                                   storage_profile_fingerprint=fingerprint(profile))
                     body.update(pinned)
                     await self.update(job_id, **pinned)
-            model = BY_ID[body['model']]
             kling = model.get('native_api') == 'kling'
             aliyun = model.get('native_api') == 'aliyun-video'
+            minimax = model.get('native_api') == 'minimax'
+            custom_image = model.get('image_api') in ('gemini', 'minimax')
             if payload is not None:
                 async with self.slots:
                     await self.update(job_id,status='running')
@@ -1030,10 +1060,20 @@ class InferenceManager:
                         references = await resolve_references(reader, body['params'], expires_in=expires_in)
                         payload = payload_for(model, body['mode'], references)
                     if kling:
-                        endpoint = kling_native.submit_path(model, body['mode'])
+                        endpoint = kling_native.submit_path(model, 'draft' if body.get('draft_job_id') else body['mode'])
                         payload = {**payload, 'options': {'external_task_id': job_id}}
                     elif aliyun:
                         endpoint = aliyun_video.SUBMIT_PATH
+                    elif minimax:
+                        endpoint = extra_video.submit_path(model)
+                    elif body['type'] == 'audio':
+                        endpoint = seed_audio.SUBMIT_PATH
+                    elif custom_image:
+                        endpoint = vendor_images.submit_path(model, body['mode'])
+                        try:
+                            payload = await vendor_images.prepare(model, payload)
+                        except ValueError as error:
+                            raise ProviderError(str(error)) from None
                     elif body['type'] == 'image':
                         edits = model.get('image_api') in ('openai','grok') and (payload.get('image') or payload.get('images'))
                         endpoint = '/v1/images/edits' if edits else '/v1/images/generations'
@@ -1054,10 +1094,24 @@ class InferenceManager:
                 if response.get('_request_id'):
                     await self.update(job_id, remote_request_id=response['_request_id'])
                 if body['type']=='image' and not kling:
+                    if custom_image:
+                        try:
+                            response = vendor_images.normalize(model, response)
+                        except ValueError as error:
+                            raise ProviderError(str(error)) from None
                     await self.complete(job_id,body,response.get('data'),response.get('usage'))
+                    return
+                if body['type'] == 'audio':
+                    try:
+                        outputs = seed_audio.outputs(response)
+                    except ValueError as error:
+                        raise ProviderError(str(error)) from None
+                    await self.complete(job_id, body, outputs, response.get('usage'))
                     return
                 if kling:
                     task = kling_native.task_response(response)
+                elif minimax:
+                    task = extra_video.task_response(response)
                 elif aliyun:
                     try:
                         task = aliyun_video.task_response(response)
@@ -1086,7 +1140,12 @@ class InferenceManager:
                         task = response.get('task')
                     if not isinstance(task,dict):
                         raise ProviderError('任务查询响应不完整，稍后重试')
-                    if body.get('params', {}).get('draft') is True:
+                    if kling and body.get('params', {}).get('draft') is True:
+                        fields = kling_native.draft_fields(task)
+                        if fields:
+                            body.update(fields)
+                            await self.update(job_id, **fields)
+                    elif body.get('params', {}).get('draft') is True:
                         expires_at = reported_draft_expiration(task)
                         if expires_at and expires_at != body.get('draft_expires_at'):
                             body['draft_expires_at'] = expires_at
@@ -1099,6 +1158,15 @@ class InferenceManager:
                         await self.update(job_id,status='failed',error='云端任务失败，请在 service-inference 控制台查看任务 '+body['remote_task_id'],remote_status=status)
                         return
                     if status=='completed':
+                        if model.get('output_type') == 'text':
+                            prompt = task.get('enhanced_prompt')
+                            if not isinstance(prompt, str) or not prompt.strip():
+                                await self.update(job_id, status='failed', error='上游没有返回增强提示词，请核对任务记录')
+                                return
+                            await self.mark_stage(job_id, body, 'source_received', once=True)
+                            await self.update(job_id, enhanced_prompt=prompt, remote_status='completed')
+                            await self.finish_archive(job_id, body, [], task.get('usage') or {})
+                            return
                         operation = 'saving'
                         if not body.get('pending_outputs') and isinstance(task.get('outputs'), list):
                             body['pending_outputs'] = [o.get('url') if isinstance(o,dict) else o for o in task['outputs']]
@@ -1172,6 +1240,11 @@ async def submit(handler, project_id, data):
             raise tornado.web.HTTPError(400, reason='样片转成片请选择 1080p 或 4K')
         payload = dict(model=model['remote_model'], resolution=resolution,
                        content=[{'type': 'draft_task', 'draft_task': {'id': remote_id}}])
+        if model.get('native_api') == 'kling':
+            try:
+                payload = kling_native.draft_payload(draft_job)
+            except ValueError as error:
+                raise tornado.web.HTTPError(400, reason=str(error)) from None
         mode = draft_job['mode']
     else:
         mode = data.get('mode')
@@ -1199,7 +1272,7 @@ async def submit(handler, project_id, data):
         if destination not in ('local', 'cloud'):
             raise tornado.web.HTTPError(400, reason='结果保存位置不正确')
         storage_fields = {'output_storage': destination}
-        if destination == 'cloud':
+        if destination == 'cloud' and model.get('output_type') != 'text':
             storage_config, profile_id, profile, shared_storage = generation_storage(handler, shared)
             if not profile:
                 message = '画布绑定的云存储已删除，请联系所有者重新配置' if shared_storage else '请先保存并启用云存储，用于保存生成结果'
@@ -1221,6 +1294,18 @@ async def submit(handler, project_id, data):
         if model['remote_model'] not in {m['id'] for m in credential['models']}:raise tornado.web.HTTPError(403,reason='所选 AK 的模型列表不包含此模型，请在卡片选择其他 AK 或模型')
         # Explicit allowlist keeps credentials and arbitrary client fields out of history.
         fields=('prompt','size','resolution','ratio','duration','generate_audio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','watermark','max_images','quality','background','n','kling_hdr','aliyun_task_type')
+        if model['type'] == 'audio':
+            fields = ('prompt','image_urls','video_urls','audio_urls','output_format','watermark','sample_rate')
+            if mode == 'series':
+                fields += ('target_language',)
+        if model.get('h3_regeneration'):
+            fields += ('source_task_id',)
+        if model.get('kling_motion'):
+            fields += ('character_orientation',)
+        if model.get('prompt_expansion_modes'):
+            fields += ('prompt_expansion_mode',)
+        if model.get('image_api') == 'minimax':
+            fields += ('output_compression',)
         source_params = draft_job['params'] if draft_job else data
         params = {k: source_params[k] for k in fields if k in source_params}
         if model.get('video_api') == 'wan' and 'wan_allowlist' in source_params:
@@ -1230,8 +1315,12 @@ async def submit(handler, project_id, data):
             params['draft'] = True
         if model.get('image_api') == 'grok':
             params.update(size=payload['resolution'], ratio=payload['aspect_ratio'], n=payload['n'])
-        if model.get('native_api') == 'kling':
+        if model.get('native_api') == 'kling' and draft_job:
+            params.update(resolution=resolution)
+        elif model.get('native_api') == 'kling':
             settings = payload['settings']
+            if data.get('draft') is True:
+                params['draft'] = True
             if card['type'] == 'image':
                 params.update(size=settings['resolution'], ratio=settings['aspect_ratio'], output_format='png')
             else:
@@ -1269,7 +1358,7 @@ async def submit(handler, project_id, data):
 
 async def serve_output(handler, output):
     filename=output.get('filename','')
-    if not re.fullmatch(r'[0-9a-f]{32}-\d+\.(jpg|png|mp4)',filename):
+    if not re.fullmatch(r'[0-9a-f]{32}-\d+\.(jpg|png|webp|mp4|wav|mp3)',filename):
         raise tornado.web.HTTPError(404)
     path=handler.settings['config']['data_dir']/'generated'/filename
     if not path.is_file():

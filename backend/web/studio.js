@@ -257,6 +257,12 @@
   };
   const cards = () => state.project.body.canvas.cards;
   const cardById = id => cards().find(c => c.id === id);
+  function availableRatios(model,mode) {
+    const ratios=model?.ratios || [];
+    const adaptive=mode==='reference' && (model?.kling_version?.startsWith('4.0') ||
+      (model?.video_api==='h3' && !model.native_api && model.remote_model!=='minimax-h3-lite'));
+    return adaptive && !ratios.includes('adaptive') ? [...ratios,'adaptive'] : ratios;
+  }
   function draft(card) {
     card.drafts ||= {};
     const selectedModel = card.model || card.drafts[card.mode]?.model;
@@ -268,7 +274,7 @@
     if(card.model && card.drafts[card.mode]?.model && card.drafts[card.mode].model!==card.model){
       card.drafts[card.mode].steps=defaults.steps;card.drafts[card.mode].cfg=defaults.cfg;
       for(const k of ['width','height','duration','output_format','optimize_mode','quality','background','n','turbo_mode','standard_steps','h3_sampling','h3_sage','h3_sol','h3_upscale','h3_two_stage','h3_first_scale','h3_refine_steps'])card.drafts[card.mode][k]=defaults[k];
-      if(spec?.native_api==='kling')for(const key of ['resolution','ratio','generate_audio','kling_hdr'])card.drafts[card.mode][key]=defaults[key];
+      if(spec?.provider==='service-inference')for(const key of ['resolution','ratio','generate_audio','kling_hdr','size','source_task_id'])card.drafts[card.mode][key]=defaults[key];
       if(spec?.provider==='service-inference')card.drafts[card.mode].refs=[];
       card.drafts[card.mode].refs=card.drafts[card.mode].refs.filter(r=>(spec?.ref_types||['image']).includes(refKind(card.drafts[card.mode],r))).slice(0,spec?.ref_limit || (card.type==='video'?2:1));
     }
@@ -277,10 +283,23 @@
     if (spec?.video_api === 'wan') current.wan_allowlist = prior?.model === selectedModel && prior.wan_allowlist === true;
     else delete current.wan_allowlist;
     if(spec?.sizes?.length && !spec.sizes.includes(current.size))current.size=spec.sizes[0];
-    if(spec?.image_api==='grok'&&!spec.ratios.includes(current.ratio))current.ratio=spec.default_ratio;
+    if(spec?.qualities?.length && !spec.qualities.includes(current.quality))current.quality=spec.qualities[0];
+    const ratios=availableRatios(spec,card.mode);
+    if(ratios.length&&!ratios.includes(current.ratio))current.ratio=spec.default_ratio||ratios[0];
+    if(spec?.type==='audio'){
+      current.sample_rate ??= spec.default_sample_rate;
+      current.target_language ||= 'en';
+    }
+    if(spec?.kling_motion)current.character_orientation ||= 'video';
+    if(spec?.prompt_expansion_modes)current.prompt_expansion_mode ||= 'balanced';
+    if(spec?.video_api==='h3'&&card.mode==='image'&&!current.first_frame&&current.image_urls){
+      const frames=referenceUrls(current,'image_urls');
+      if(frames.length<=2){[current.first_frame,current.last_frame='']=frames;current.image_urls='';}
+    }
     if(spec?.resolutions?.length && !spec.resolutions.includes(current.resolution))current.resolution=defaults.resolution;
     if(spec?.native_api==='kling'&&spec.type==='video'){
       if(!spec.kling_last_frame)current.last_frame='';
+      if(spec.kling_audio==='always')current.generate_audio=true;
       if(current.resolution==='720p')current.kling_hdr=false;
     }
     if(spec?.native_api==='aliyun-video'){
@@ -349,7 +368,7 @@
   }
   function position(card, el) {
     Object.assign(el.style,{left:card.x+'px',top:card.y+'px',width:card.w+'px',height:card.h+'px'});
-    if(['image','video'].includes(card.type)){
+    if(['image','video','audio'].includes(card.type)){
       el.classList.toggle('generation-wide',card.w>=760);
       const toggle=el.querySelector('[data-card-layout]');
       if(toggle){toggle.textContent=card.w>=760?'上下布局':'左右布局';toggle.setAttribute('aria-label',card.w>=760?'收窄卡片，切换上下布局':'展开卡片，切换左右布局');}
@@ -373,8 +392,8 @@
     return '';
   }
   function referenceLabel(card,i){if((card.model||'').startsWith('qwen-image-2.1'))return 'Image '+(i+1);if(card.mode==='reference'){const d=draft(card),kind=refKind(d,d.refs[i]);return `${{image:'Picture',video:'Video',audio:'Audio'}[kind]} ${d.refs.slice(0,i+1).filter(r=>refKind(d,r)===kind).length}`;}return card.type==='video'?(i?'尾帧':'首帧'):String(i+1);}
-  function usesCloudFrames(model){return model.api_version==='v2'||model.video_api==='wan'||['kling','aliyun-video'].includes(model.native_api);}
-  function acceptsReference(card,mime){const spec=availableCardModel(card);if(!spec)return false;if(spec.native_api==='aliyun-video')return referenceTypeLimit(spec,mime?.split('/')[0])>0;if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
+  function usesCloudFrames(model){return model.api_version==='v2'||['h3','wan'].includes(model.video_api)||['kling','aliyun-video'].includes(model.native_api);}
+  function acceptsReference(card,mime){const spec=availableCardModel(card);if(!spec)return false;if(spec.type==='audio'||spec.h3_regeneration||spec.native_api==='aliyun-video')return referenceTypeLimit(spec,mime?.split('/')[0])>0;if(spec?.native_api==='kling')return ['image','video'].some(kind=>mime?.startsWith(kind+'/')&&(kind==='image'||spec.modes.includes('reference')));if(spec?.provider==='service-inference')return mime?.startsWith('image/')||(spec.type==='video'&&spec.modes.includes('reference')&&['video','audio'].includes(mime?.split('/')[0]));return (state.models.find(m=>m.id===card.model)?.ref_types || ['image']).includes(mime?.split('/')[0]);}
   function refKind(d,id){return d.ref_info?.[id]?.mime?.split('/')[0] || 'image';}
   function rememberRef(d,asset){(d.ref_info ||= {})[asset.id]={mime:asset.mime,name:asset.name};}
   function checkRefCount(card,d,mime){const kind=mime.split('/')[0];if(!acceptsReference(card,mime))throw Error('当前模型不支持此参考类型');if(d.refs.length>=referenceLimit(card))throw Error(`最多 ${referenceLimit(card)} 项参考素材`);if(kind!=='image'&&d.refs.filter(r=>refKind(d,r)===kind).length>=3)throw Error('视频和音频各最多 3 项');}
@@ -411,7 +430,7 @@
       const number=key==='last_frame'?2:index+1;
       const klingId={first_frame:'first_frame_1',last_frame:'last_frame_1',image_urls:'image_'+number,video_urls:'video_'+number};
       const model=state.models.find(m=>m.id===d.model);
-      const token=model?.native_api==='aliyun-video'?aliyunReferenceToken(model,kind,number,key):d.model?.startsWith('si:kling-')?'@'+klingId[key]:d.model?.startsWith('si:wan3.0-video')?({Image:'图',Video:'视频',Audio:'音频'}[kind])+number:'@'+kind+number;
+      const token=model?.video_api==='h3'||model?.image_api==='minimax'||model?.remote_model==='minimax-h3'?'<'+(kind==='Image'?'Picture':kind)+' '+number+'>':model?.native_api==='aliyun-video'?aliyunReferenceToken(model,kind,number,key):d.model?.startsWith('si:kling-')?'@'+klingId[key]:d.model?.startsWith('si:wan3.0-video')?({Image:'图',Video:'视频',Audio:'音频'}[kind])+number:'@'+kind+number;
       const privateObject=url.match(/^\/(?:hotpoor\/director\/)?api\/storage\/uploads\/([0-9a-f]{32})\/read$/);
       const previewURL=privateObject?'/api/storage/uploads/'+privateObject[1]+'/read':url;
       const safe=/^https?:\/\//i.test(url)||!!privateObject;
@@ -476,7 +495,7 @@
       }else{
         for(const job of state.history.filter(h=>h.body.card_id===source.id&&h.body.status==='completed'))for(const [index,output] of job.body.outputs.entries()){
           const key=job.block_id+':'+index;if(seen.has(key))continue;seen.add(key);
-          materials.push({attachment:{source:'output',id:job.block_id,index,url:outputUrl(job,index),mime:job.body.type==='image'?'image/png':'video/mp4',name:job.body.model},key,storage:output.remote_url?'cloud':undefined,url:output.remote_url||`/api/outputs/${job.block_id}/${index}`,name:cardName(source)+' · '+date(job.createtime)+' · 结果 '+(index+1),mime:job.body.type==='image'?'image/png':'video/mp4'});
+          materials.push({attachment:{source:'output',id:job.block_id,index,url:outputUrl(job,index),mime:output.mime||(job.body.type==='image'?'image/png':'video/mp4'),name:job.body.model},key,storage:output.remote_url?'cloud':undefined,url:output.remote_url||`/api/outputs/${job.block_id}/${index}`,name:cardName(source)+' · '+date(job.createtime)+' · 结果 '+(index+1),mime:output.mime||(job.body.type==='image'?'image/png':'video/mp4')});
         }
       }
     }
@@ -500,13 +519,13 @@
       const kind=material.mime.split('/')[0];
       const previousMode=card.mode;
       const aliyun=model.native_api==='aliyun-video';
-      const keepEdit=card.mode==='edit'&&(model.native_api==='kling'||model.video_api==='wan'&&kind==='video'||aliyun&&!model.aliyun_all_in_one||aliyun&&kind==='video');
-      const keepFrame=(model.native_api==='kling'||aliyun)&&card.mode==='image'&&kind==='image';
+      const keepEdit=model.h3_regeneration||(model.type==='audio'&&((card.mode==='edit'&&kind==='audio')||(card.mode==='series'&&kind==='video')))||card.mode==='edit'&&(model.native_api==='kling'||model.video_api==='wan'&&kind==='video'||aliyun&&!model.aliyun_all_in_one||aliyun&&kind==='video');
+      const keepFrame=(usesCloudFrames(model)||aliyun)&&card.mode==='image'&&kind==='image';
       card.mode=keepEdit||keepFrame?card.mode:aliyun&&model.modes.includes('edit')&&!model.modes.includes('reference')?'edit':model.type==='image'?'image':model.modes.includes('reference')?'reference':'image';
       const field=kind==='video'?'video_urls':kind==='audio'?'audio_urls':usesCloudFrames(model)&&model.type==='video'&&card.mode==='image'?'first_frame':'image_urls';
       if(material.storage==='cloud'){
         const d=draft(card);
-        const single=field==='first_frame'||card.mode==='edit'&&field==='video_urls';
+        const single=field==='first_frame'||(model.type==='audio'&&card.mode!=='reference')||(!model.h3_regeneration&&card.mode==='edit'&&field==='video_urls');
         const urls=referenceUrls(d,field);
         const error=single||urls.includes(material.url)?'':cloudReferenceCountError(model,card.mode,d,field,1);
         if(error){card.mode=previousMode;tell(error);return;}
@@ -535,7 +554,7 @@
   }
   const sourceForModel = model => model.provider === 'service-inference' ? 'cloud' : 'local';
   function generationSource(card) {
-    if (window.directorCloud) return 'cloud';
+    if (window.directorCloud || card.type === 'audio') return 'cloud';
     if (card.model_source === 'cloud' || card.model_source === 'local') return card.model_source;
     const savedModel = card.model || card.drafts?.[card.mode]?.model;
     return savedModel?.startsWith('si:') ? 'cloud' : 'local';
@@ -608,7 +627,7 @@
     }
     const d = model ? draft(card) : null, unsupported = model?.available===false||!model?.modes.includes(card.mode);
     const tabLabels = card.type === 'image' ? ['文生图','图生图','参考图'] : ['文生视频','图生视频','多元素参考'];
-    el.innerHTML = `<header class="card-heading"><span class="card-grip">⠿</span><strong title="${esc(cardName(card))}">${esc(cardName(card))}</strong><button class="quiet rename-card" title="重命名卡片" aria-label="重命名卡片">✎</button><small>${card.id.slice(0,6).toUpperCase()}</small><button class="quiet remove-card" title="移除卡片">✕</button></header><div class="card-progress"></div><div class="card-content"><section class="card-results"></section><details class="imported-library" open></details>${!window.directorCloud?`<label class="model-picker">生成方式<select data-model-source>${sourceOptions(source)}</select></label>`:''}${credentials?`<label class="model-picker">生成 AK<select data-credential><option value="">请选择生成 AK</option>${credentials.keys.map(p=>`<option value="${esc(p.id)}" ${p.id===card.credential_id?'selected':''}>${esc(p.name)}</option>`).join('')}${card.credential_id&&!credentials.keys.some(p=>p.id===card.credential_id)?'<option selected disabled>原 AK 在当前账号不可用，请重新选择</option>':''}</select></label>`:''}<label class="model-picker">${window.directorCloud?'云端模型':'模型'}<select data-field="model" ${available.length?'':'disabled'}>${!model?`<option value="" selected disabled>${available.length?'请选择模型':source==='cloud'?'暂无可用云端模型，请检查生成 AK':'暂无可用本地模型'}</option>`:''}${available.map(m=>`<option value="${m.id}" ${m.available===false?'disabled':''} ${m.id===model?.id?'selected':''}>${esc(m.name)}${m.available===false?'（所选 AK 不可用）':''}</option>`).join('')}</select></label><div class="generation-tabs" role="tablist">${['text','image','reference','edit','series'].map((m,i)=>model?.modes.includes(m)?`<button role="tab" aria-selected="${m===card.mode}" data-mode="${m}">${model?.mode_labels?.[m]|| (model?.type==='image'&&model?.provider==='service-inference'?({text:'文生图',image:'图片编辑',reference:'多图融合',edit:'交互编辑',series:'组图生成'}[m]):tabLabels[i])}</button>`:'').join('')}</div><div class="generation-settings">${model?`${model?.note?`<p class="mode-note">${esc(model.note)}</p>`:''}<label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>${d.model==='z-image'?`<label>反向提示词<textarea data-field="negative_prompt" rows="2" placeholder="希望避免的内容…">${esc(d.negative_prompt)}</textarea></label>`:''}${card.mode!=='text' ? `<div class="ref-zone" tabindex="0"><span>${card.mode==='reference'?'参考素材（按类型编号）':card.type==='video'?(referenceLimit(card)>1?'首帧 / 尾帧（可选）':'首帧图片'):'输入图片'}</span><button class="quiet choose-ref">＋ 添加${model?.ref_types?'素材':'图片'} · 拖入 / 粘贴</button><input hidden class="ref-upload" type="file" accept="${model?.ref_types?'image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/*':'image/png,image/jpeg,image/webp'}" ${card.type==='video'||card.mode==='reference'?'multiple':''}></div><div class="ref-list">${d.refs.map((r,i)=>`<div>${refKind(d,r)==='image'?`<button type="button" class="local-reference-mention" data-ref-mention="${esc(localReferenceToken(d,i))}" title="插入 ${esc(localReferenceToken(d,i))}">${refPreview(d,r)}</button>`:refPreview(d,r)}<button class="quiet" data-remove-ref="${i}" title="移除参考素材">✕</button><small>${referenceLabel(card,i)}</small><button type="button" class="quiet reference-token" data-ref-mention="${esc(localReferenceToken(d,i))}">${esc(localReferenceToken(d,i))}</button></div>`).join('')}</div>`:''}${sizeHelp(card,model)}${h3Options(card)}${model?.supports_turbo?`<label class="cloud-checkbox"><input data-field="turbo_mode" type="checkbox" ${d.turbo_mode?'checked':''}>Turbo 加速 · 4 步</label><p class="mode-note">更快预览，细节、动作和声音效果可能有变化；关闭后恢复标准步数。</p>`:''}<div class="parameter-grid"><label>宽度<input data-field="width" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.width}"></label><label>高度<input data-field="height" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.height}"></label><label>步数<input data-field="steps" type="number" min="1" max="${d.model==='z-image'?60:40}" value="${d.steps}" ${model?.fixed_steps||(model?.supports_turbo&&d.turbo_mode)?'readonly':''}></label>${d.model==='z-image'?`<label>CFG / 提示词引导<input data-field="cfg" type="number" min="1" max="20" step="0.5" value="${d.cfg}"></label>`:''}${card.type==='video'?`<label>时长 / 秒<input data-field="duration" type="number" min="1" max="15" step="1" value="${d.duration}"></label>`:(d.model||'').startsWith('qwen-image-2.1')?'':`<label>重绘强度<input data-field="denoise" type="number" min="0.01" max="1" step="0.05" value="${d.denoise}" ${card.mode==='text'?'disabled':''}></label>`}</div><label>种子 <small>−1 为随机</small><input data-field="seed" type="number" min="-1" max="9007199254740991" value="${d.seed}"></label><button class="generate" ${unsupported?'disabled':''}>${unsupported?'当前模式暂不可生成':'生成'+(card.type==='image'?'图片':'视频')+' ↗'}</button><p class="card-feedback" role="status"></p>`:'<button class="generate" disabled>请选择生成模型</button><p class="card-feedback" role="status"></p>'}</div></div>${['n','s','e','w','ne','nw','se','sw'].map(dir=>`<div class="resize-handle resize-${dir}" data-resize="${dir}"></div>`).join('')}`;
+    el.innerHTML = `<header class="card-heading"><span class="card-grip">⠿</span><strong title="${esc(cardName(card))}">${esc(cardName(card))}</strong><button class="quiet rename-card" title="重命名卡片" aria-label="重命名卡片">✎</button><small>${card.id.slice(0,6).toUpperCase()}</small><button class="quiet remove-card" title="移除卡片">✕</button></header><div class="card-progress"></div><div class="card-content"><section class="card-results"></section><details class="imported-library" open></details>${!window.directorCloud&&card.type!=='audio'?`<label class="model-picker">生成方式<select data-model-source>${sourceOptions(source)}</select></label>`:''}${credentials?`<label class="model-picker">生成 AK<select data-credential><option value="">请选择生成 AK</option>${credentials.keys.map(p=>`<option value="${esc(p.id)}" ${p.id===card.credential_id?'selected':''}>${esc(p.name)}</option>`).join('')}${card.credential_id&&!credentials.keys.some(p=>p.id===card.credential_id)?'<option selected disabled>原 AK 在当前账号不可用，请重新选择</option>':''}</select></label>`:''}<label class="model-picker">${window.directorCloud?'云端模型':'模型'}<select data-field="model" ${available.length?'':'disabled'}>${!model?`<option value="" selected disabled>${available.length?'请选择模型':source==='cloud'?'暂无可用云端模型，请检查生成 AK':'暂无可用本地模型'}</option>`:''}${available.map(m=>`<option value="${m.id}" ${m.available===false?'disabled':''} ${m.id===model?.id?'selected':''}>${esc(m.name)}${m.available===false?'（所选 AK 不可用）':''}</option>`).join('')}</select></label><div class="generation-tabs" role="tablist">${['text','image','reference','edit','series'].map((m,i)=>model?.modes.includes(m)?`<button role="tab" aria-selected="${m===card.mode}" data-mode="${m}">${model?.mode_labels?.[m]|| (model?.type==='image'&&model?.provider==='service-inference'?({text:'文生图',image:'图片编辑',reference:'多图融合',edit:'交互编辑',series:'组图生成'}[m]):tabLabels[i])}</button>`:'').join('')}</div><div class="generation-settings">${model?`${model?.note?`<p class="mode-note">${esc(model.note)}</p>`:''}<label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>${d.model==='z-image'?`<label>反向提示词<textarea data-field="negative_prompt" rows="2" placeholder="希望避免的内容…">${esc(d.negative_prompt)}</textarea></label>`:''}${card.mode!=='text' ? `<div class="ref-zone" tabindex="0"><span>${card.mode==='reference'?'参考素材（按类型编号）':card.type==='video'?(referenceLimit(card)>1?'首帧 / 尾帧（可选）':'首帧图片'):'输入图片'}</span><button class="quiet choose-ref">＋ 添加${model?.ref_types?'素材':'图片'} · 拖入 / 粘贴</button><input hidden class="ref-upload" type="file" accept="${model?.ref_types?'image/png,image/jpeg,image/webp,video/mp4,video/webm,audio/*':'image/png,image/jpeg,image/webp'}" ${card.type==='video'||card.mode==='reference'?'multiple':''}></div><div class="ref-list">${d.refs.map((r,i)=>`<div>${refKind(d,r)==='image'?`<button type="button" class="local-reference-mention" data-ref-mention="${esc(localReferenceToken(d,i))}" title="插入 ${esc(localReferenceToken(d,i))}">${refPreview(d,r)}</button>`:refPreview(d,r)}<button class="quiet" data-remove-ref="${i}" title="移除参考素材">✕</button><small>${referenceLabel(card,i)}</small><button type="button" class="quiet reference-token" data-ref-mention="${esc(localReferenceToken(d,i))}">${esc(localReferenceToken(d,i))}</button></div>`).join('')}</div>`:''}${sizeHelp(card,model)}${h3Options(card)}${model?.supports_turbo?`<label class="cloud-checkbox"><input data-field="turbo_mode" type="checkbox" ${d.turbo_mode?'checked':''}>Turbo 加速 · 4 步</label><p class="mode-note">更快预览，细节、动作和声音效果可能有变化；关闭后恢复标准步数。</p>`:''}<div class="parameter-grid"><label>宽度<input data-field="width" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.width}"></label><label>高度<input data-field="height" type="number" min="256" max="1536" step="${model?.dimension_step || (card.type==='image'?16:32)}" value="${d.height}"></label><label>步数<input data-field="steps" type="number" min="1" max="${d.model==='z-image'?60:40}" value="${d.steps}" ${model?.fixed_steps||(model?.supports_turbo&&d.turbo_mode)?'readonly':''}></label>${d.model==='z-image'?`<label>CFG / 提示词引导<input data-field="cfg" type="number" min="1" max="20" step="0.5" value="${d.cfg}"></label>`:''}${card.type==='video'?`<label>时长 / 秒<input data-field="duration" type="number" min="1" max="15" step="1" value="${d.duration}"></label>`:(d.model||'').startsWith('qwen-image-2.1')?'':`<label>重绘强度<input data-field="denoise" type="number" min="0.01" max="1" step="0.05" value="${d.denoise}" ${card.mode==='text'?'disabled':''}></label>`}</div><label>种子 <small>−1 为随机</small><input data-field="seed" type="number" min="-1" max="9007199254740991" value="${d.seed}"></label><button class="generate" ${unsupported?'disabled':''}>${unsupported?'当前模式暂不可生成':'生成'+(card.type==='image'?'图片':'视频')+' ↗'}</button><p class="card-feedback" role="status"></p>`:'<button class="generate" disabled>请选择生成模型</button><p class="card-feedback" role="status"></p>'}</div></div>${['n','s','e','w','ne','nw','se','sw'].map(dir=>`<div class="resize-handle resize-${dir}" data-resize="${dir}"></div>`).join('')}`;
     el.insertAdjacentHTML('beforeend',cardPorts());
     if(model?.provider==='service-inference')el.querySelector('.generation-settings').innerHTML=cloudFields(card,model,d);
     arrangeGenerationCard(card, el, model);
@@ -634,7 +653,7 @@
     const mentions=settings.querySelector('.reference-mentions');
     if(parameters&&prompt)(mentions||prompt).after(parameters);
     const footer=document.createElement('div');footer.className='generation-submit';
-    if(model)footer.innerHTML='<button type="button" class="quiet generation-size-link" data-edit-dimensions title="查看并调整输出尺寸"><span class="generation-size-summary"></span><small>调整尺寸 ↗</small></button>';
+    if(model)footer.innerHTML='<button type="button" class="quiet generation-size-link" data-edit-dimensions title="查看并调整输出参数"><span class="generation-size-summary"></span><small>'+(card.type==='audio'?'调整格式':'调整尺寸')+' ↗</small></button>';
     footer.append(settings.querySelector('.generate'),settings.querySelector('.card-feedback'));
     workspace.after(footer);
     const toggle=document.createElement('button');toggle.type='button';toggle.className='quiet card-layout-toggle';toggle.dataset.cardLayout='';
@@ -645,12 +664,17 @@
     const el=document.querySelector(`[data-card="${card.id}"]`),output=el?.querySelector('.generation-size-summary');if(!output)return;
     const d=draft(card),model=state.models.find(m=>m.id===card.model);
     const kling=model?.native_api==='kling',edit=kling&&card.mode==='edit';
-    const ratio=kling&&['image','edit'].includes(card.mode)?'跟随素材':d.ratio;
+    if(card.type==='audio'){
+      output.textContent=String(d.output_format).toUpperCase()+' · '+d.sample_rate+' Hz';
+      return;
+    }
+    if(model?.output_type==='text'){output.textContent='提示词增强 · 文字结果';return;}
+    const ratio=model?.kling_motion||model?.h3_regeneration||((kling||model?.video_api==='h3')&&['image','edit'].includes(card.mode))?'跟随素材':d.ratio;
     const size=model?.provider==='service-inference'?(card.type==='video'?`${d.draft ? '480p 样片' : d.resolution} · ${ratio}`:d.size):`${d.width} × ${d.height} px`;
-    output.textContent=size+(card.type==='video'?(edit?' · 自动时长':` · ${d.duration} 秒`):'');
+    output.textContent=size+(card.type==='video'?(edit||d.duration===-1?' · 自动时长':` · ${d.duration} 秒`):'');
     el.querySelector('.generation-size-link').classList.toggle('size-invalid',!!checkSize(card));
   }
-  function parameterSummary(body){const p=body.params;if(body.provider==='service-inference')return body.type==='image'?`分辨率 ${p.size}`:`${p.draft ? '样片 · ' : body.draft_job_id ? '样片转成片 · ' : ''}${p.resolution} · ${p.ratio} · ${p.duration===-1?'自动时长':p.duration+' 秒'}`;return `${p.width} × ${p.height} · ${p.steps} 步${body.model==='minimax-h3-ref2va'?(p.turbo_mode?' · Turbo':' · 标准'):body.model==='minimax-h3-fast'?' · FastH3':body.model==='minimax-h3'?(p.h3_sampling==='standard'?' · 标准':' · Turbo'):''}${p.h3_two_stage?' · 潜空间双采 '+(p.h3_first_scale||.5)*100+'% / 精修 '+(p.h3_refine_steps||3)+' 步':''}${p.h3_sol?' · Sol-Attn':''}${p.h3_sage?' · Sage':''}${p.h3_upscale>1?' · RTX '+p.h3_upscale+'× → '+p.width*p.h3_upscale+' × '+p.height*p.h3_upscale:''} · seed ${p.seed}`;}
+  function parameterSummary(body){const p=body.params;if(body.type==='audio')return (p.output_format||'mp3')+' · '+(p.sample_rate||44100)+' Hz';if(body.enhanced_prompt)return '提示词增强';if(body.provider==='service-inference')return body.type==='image'?`分辨率 ${p.size}`:`${p.draft ? '样片 · ' : body.draft_job_id ? '样片转成片 · ' : ''}${p.resolution} · ${p.ratio} · ${p.duration===-1?'自动时长':p.duration+' 秒'}`;return `${p.width} × ${p.height} · ${p.steps} 步${body.model==='minimax-h3-ref2va'?(p.turbo_mode?' · Turbo':' · 标准'):body.model==='minimax-h3-fast'?' · FastH3':body.model==='minimax-h3'?(p.h3_sampling==='standard'?' · 标准':' · Turbo'):''}${p.h3_two_stage?' · 潜空间双采 '+(p.h3_first_scale||.5)*100+'% / 精修 '+(p.h3_refine_steps||3)+' 步':''}${p.h3_sol?' · Sol-Attn':''}${p.h3_sage?' · Sage':''}${p.h3_upscale>1?' · RTX '+p.h3_upscale+'× → '+p.width*p.h3_upscale+' × '+p.height*p.h3_upscale:''} · seed ${p.seed}`;}
   function cloudFields(card,model,d){
     const videoOption = (key, label) => `<label class="video-generation-option"><input data-field="${key}" type="checkbox" ${d[key]?'checked':''}>${label}</label>`;
     const select=(key,label,values,labels={})=>`<label>${label}<select data-field="${key}">${values.map(v=>`<option value="${v}" ${d[key]===v?'selected':''}>${labels[v]??(key==='resolution'&&v==='4k'?'4K':v)}</option>`).join('')}</select></label>`;
@@ -659,19 +683,33 @@
     const aliyun=model.native_api==='aliyun-video',aliyunEdit=aliyun&&card.mode==='edit';
     const happywan=model.aliyun_all_in_one;
     const refs=(key,label,rows=2)=>{
-      const accept=key==='video_urls'?((aliyun||wan||kling||model.remote_model==='minimax-h3')?'video/mp4,video/quicktime':'video/mp4,video/webm'):key==='audio_urls'?((aliyun||wan||model.remote_model==='minimax-h3')?'.mp3,.wav':'audio/*'):'image/png,image/jpeg,image/webp';
+      const accept=key==='video_urls'?((aliyun||wan||kling||model.video_api==='h3'||model.type==='audio'||model.remote_model==='minimax-h3')?'video/mp4,video/quicktime':'video/mp4,video/webm'):key==='audio_urls'?((aliyun||wan||model.video_api==='h3'||model.type==='audio'||model.remote_model==='minimax-h3')?'.mp3,.wav':'audio/*'):'image/png,image/jpeg,image/webp';
       return `<div class="cloud-ref-zone" data-cloud-field="${key}"><label>${label}<textarea data-field="${key}" rows="${rows}" placeholder="https://…">${esc(d[key]||'')}</textarea></label><button type="button" class="quiet" data-cloud-upload="${key}" data-cloud-accept="${accept}" ${rows>1?'data-cloud-multiple':''}>＋ 选择文件直传 · 拖入 / 粘贴</button>${cloudRetries.get(card.id+':'+key)?.model===card.model&&cloudRetries.get(card.id+':'+key)?.mode===card.mode?`<button class="quiet" data-cloud-retry="${key}">重试上次直传 / 确认</button>`:''}</div>`;
     };
     let html=`${model.available===false?'<p class="mode-note">当前 Key 的模型列表不包含此模型，请在设置中切换 Key 或重新选择模型。</p>':''}<p class="mode-note">${esc(model.note)}</p><label>提示词<textarea data-field="prompt" rows="3" placeholder="描述画面、镜头、光线与情绪…">${esc(d.prompt)}</textarea></label>`;
+    if(model.type==='audio'){
+      if(card.mode==='series')html='<p class="mode-note">'+esc(model.note)+'</p>';
+      else html=html.replace('描述画面、镜头、光线与情绪…',card.mode==='edit'?'描述需要分离的人声、音乐和音效…':'写出要朗读的台词，并说明音色、语气与环境…');
+      html+='<div class="parameter-grid">'+select('output_format','音频格式',model.output_formats)+select('sample_rate','采样率 / Hz',model.sample_rates);
+      if(card.mode==='series')html+=select('target_language','翻配语言',model.target_languages,model.language_labels);
+      html+=videoOption('watermark','音频水印')+'</div>';
+      if(card.mode==='reference'){
+        html+='<p class="reference-mention-help">可参考一张图，或一段视频与最多六段音频。图片需单独使用。</p>';
+        html+=refs('image_urls','参考图片 URL',1)+refs('video_urls','参考视频 URL',1)+refs('audio_urls','参考音频 URL · 每行一段');
+      }else if(card.mode==='edit')html+=refs('audio_urls','待分轨的音频 URL',1);
+      else if(card.mode==='series')html+=refs('video_urls','待翻配的视频 URL',1);
+      return html+'<button class="generate" '+(model.available===false?'disabled':'')+'>生成音频 ↗</button><p class="card-feedback" role="status"></p>';
+    }
     if(card.mode!=='text'){
       const frames=model.type==='video'&&usesCloudFrames(model)&&card.mode==='image';
       const tail=aliyun?happywan:!kling||model.kling_last_frame;
-      const videoReference=model.type==='video'&&card.mode==='reference';
+      const videoReference=model.type==='video'&&(card.mode==='reference'||model.h3_regeneration);
       const referenceKeys=wanEdit||aliyunEdit&&happywan?['video_urls']:frames?['first_frame',...(tail?['last_frame']:[])]:['image_urls'];
       if(klingEdit||aliyunEdit&&!happywan||videoReference&&referenceTypeLimit(model,'video'))referenceKeys.push('video_urls');
       if(videoReference&&referenceTypeLimit(model,'audio'))referenceKeys.push('audio_urls');
       html+='<p class="reference-mention-help">选中提示词文字后点击素材替换为编号；也可在光标处插入。</p><div class="reference-mentions">'+referenceKeys.map(key=>`<div data-reference-field="${key}">${cloudReferenceMentions(d,key)}</div>`).join('')+'</div>';
       html+='<p class="mode-note">填写公网直链（每行一项），或选择文件直传到已配置的云存储。</p>';
+      if(model.h3_regeneration)html+='<label>原生视频任务 ID（与原片素材二选一）<input data-field="source_task_id" maxlength="200" value="'+esc(d.source_task_id||'')+'"></label><p class="reference-mention-help">用素材重制时，视频第一行填 768P 原片，其余行填原参考视频。</p>';
       if(wanEdit)html+=refs('video_urls','原视频 URL',1)+'<p class="mode-note">在提示词里写明编辑或延长意图，提交时使用自适应画幅。</p>';
       else if(frames){
         if(happywan)html+='<p class="mode-note">请提供首帧、尾帧或两张图片。画幅随素材调整。</p>';
@@ -691,7 +729,14 @@
     if(!kling&&model.type==='image'&&card.mode==='reference')html+='<p class="mode-note">至少两张参考图，提示词按上传顺序使用「图1」「图2」描述融合关系。</p>';
     if(!kling&&model.type==='image'&&card.mode==='series')html+='<p class="mode-note">可不填参考图。模型根据提示词生成关联组图，实际张数可能少于上限；参考图 + 最多生成张数不能超过 15。</p>';
     html+='<div class="parameter-grid">';
-    if(model.image_api==='grok'){
+    if(['gemini','minimax'].includes(model.image_api)){
+      html+=select('size','图片分辨率',model.sizes)+select('ratio','画面比例',model.ratios);
+      if(model.image_api==='minimax'){
+        html+=select('output_format','输出格式',model.output_formats);
+        html+='<label>生成张数<input data-field="n" type="number" min="1" max="10" step="1" value="'+esc(d.n)+'"></label>';
+      }
+    }
+    else if(model.image_api==='grok'){
       html+=select('size','图片分辨率',model.sizes)+select('ratio','画面比例',model.ratios);
       if(model.qualities.length)html+=select('quality','画质',model.qualities);
       html+=`<label>生成张数<input data-field="n" type="number" min="1" max="10" step="1" value="${d.n}"></label>`;
@@ -707,11 +752,14 @@
       }
       else html+=`<label class="cloud-checkbox"><input data-field="watermark" type="checkbox" ${d.watermark?'checked':''}>AI 生成水印</label>`;
     }
+    else if(model.kling_motion){
+      html+=select('resolution','视频分辨率',model.resolutions)+select('character_orientation','人物朝向', ['video','image'],{image:'跟随图片 · 最多 10 秒',video:'跟随视频 · 最多 30 秒'});
+    }
     else if(kling){
-      html+=select('resolution','视频分辨率',model.resolutions);
+      if(model.draft_final_resolutions?.length)html+=videoOption('draft','样片模式 · 480p');
+      html+=d.draft?'<label>视频分辨率<select data-field="resolution" disabled><option value="480p">480p</option></select></label>':select('resolution','视频分辨率',model.resolutions);
       if(['text','reference'].includes(card.mode)){
-        const ratios=card.mode==='reference'&&model.kling_version.startsWith('4.0')?[...model.ratios,'adaptive']:model.ratios;
-        html+=select('ratio','画面比例',ratios);
+        html+=select('ratio','画面比例',availableRatios(model,card.mode));
       }
       if(!klingEdit){
         const durations=model.duration_options.length?model.duration_options:(model.kling_version==='o1'&&card.mode!=='reference'?[5,10]:[]);
@@ -719,6 +767,14 @@
       }
       if(model.kling_audio==='optional')html+=videoOption('generate_audio', '生成音频');
       if(model.kling_hdr)html+=`<label class="cloud-checkbox"><input data-field="kling_hdr" type="checkbox" ${d.kling_hdr?'checked':''} ${d.resolution==='720p'?'disabled':''}>HDR（1080p / 4K）</label>`;
+    }
+    else if(model.video_api==='h3'){
+      html+=select('resolution',model.h3_regeneration?'重制分辨率':'视频分辨率',model.resolutions);
+      if(!model.h3_regeneration){
+        if(card.mode!=='image')html+=select('ratio','画面比例',availableRatios(model,card.mode));
+        html+='<label>时长 / 秒<input data-field="duration" type="number" min="'+model.min_duration+'" max="'+model.max_duration+'" value="'+esc(d.duration)+'"></label>';
+        if(model.prompt_expansion_modes)html+=select('prompt_expansion_mode','提示词扩展',model.prompt_expansion_modes,{balanced:'均衡',disabled:'关闭',quality:'质量优先'});
+      }
     }
     else if(aliyun){
       html+=select('resolution','视频分辨率',model.resolutions);
@@ -745,7 +801,7 @@
       if(wan)html+=videoOption('wan_allowlist', '开白（需所选 AK 已获授权）');
     }
     const delivery=kling?'已受理的任务可在重启后继续查询。结果按提交时选定的位置归档。费用在 TokenMart 账单查看。':'图片请求完成前请保持应用开启。提交后由云端计费并处理。结果按提交时选择保存到本机或云存储；在线版保存到云存储。视频可在重启后继续查询。云端接口暂不支持取消任务。';
-    return html+'</div><p class="mode-note">'+delivery+'</p><button class="generate" '+(model.available===false?'disabled':'')+'>生成'+(card.type==='image'?'图片':d.draft?'样片':'视频')+' ↗</button><p class="card-feedback" role="status"></p>';
+    return html+'</div><p class="mode-note">'+delivery+'</p><button class="generate" '+(model.available===false?'disabled':'')+'>生成'+(card.type==='image'?'图片':model.output_type==='text'?'增强提示词':d.draft?'样片':'视频')+' ↗</button><p class="card-feedback" role="status"></p>';
   }
   function videoFrameTools(url){
     return `<div class="video-frame-tools" data-frame-url="${esc(url)}" role="group" aria-label="视频提帧"><span class="frame-tools-caption">提帧</span><button class="quiet" data-extract-frame="last" title="提取视频最后一帧">最后一帧</button><span class="frame-tools-divider" aria-hidden="true"></span><div class="frame-time-group"><label class="frame-time-input"><input class="frame-seconds" type="number" min="0" step="0.1" value="0" aria-label="提取帧的秒数"><span>秒</span></label><button class="quiet" data-extract-frame="time" title="提取指定秒数的画面">按秒提取</button></div></div>`;
@@ -890,7 +946,9 @@
     }).join('')}${upstreamOutputSources(row)}</div>`;
   }
   function jobMedia(row,index=0,mini=false,frames=true) {
-    const url = esc(outputUrl(row,index));
+    const source = outputUrl(row,index);
+    const url = esc(source);
+    if(row.body.type==='audio')return mini?'<span>♫ 音频</span>':window.directorAudio.markup(source,`output:${row.block_id}:${index}`,'生成音频');
     return row.body.type === 'video' ? (!mini&&frames?videoMedia(outputUrl(row,index)):`<video src="${url}" ${mini?'preload="none"':'controls preload="metadata"'}></video>`) : `<img src="${url}" data-preview="${url}" data-preview-copy="/api/outputs/${row.block_id}/${index}" data-preview-title="${esc(row.body.model)} · ${date(row.createtime)}" ${mini?'':'role="button" tabindex="0"'} title="${mini?'点击切换当前图片':'点击放大预览'}" alt="生成图片" loading="lazy">`;
   }
   function formatDuration(milliseconds){
@@ -1052,7 +1110,7 @@
       }
     }
     const savedPins=new Map([...el.querySelectorAll('[data-pinned-job]')].map(node=>[node.dataset.pinnedJob,{node,playing:!node.querySelector('video')?.paused}]));
-    el.innerHTML = `<div class="result-stage" ${transferLabel(selected?.body)?'hidden':''}>${selected?.body.outputs.length ? jobMedia(selected,0,false,false) : `<div class="result-placeholder"><span>${card.type==='image'?'◧':'▷'}</span><p>${selected ? esc(selected.body.provider==='service-inference'&&['submitting','queued','running'].includes(selected.body.status)?cloudPhase(selected.body):jobLabel(selected.body)) : '你的下一帧，从这里诞生'}</p></div>`}</div>${selected?.body.outputs.length?materialHandle('output:'+selected.block_id+':0'):''}${draftAction}${pendingOutputSources(selected)||pendingOutputSources(active)}${selected?.body.outputs.length>1&&(selected.body.type==='image'||selected.body.params.h3_upscale>1)?`<div class="group-output-heading">${selected.body.type==='image'?'组图 · '+selected.body.outputs.length+' 张，点击查看':'超分成片 / 原始视频'}</div><div class="group-outputs">${selected.body.outputs.map((_,i)=>`<div>${jobMedia(selected,i,false,false)}<small>第 ${i+1} 张</small></div>`).join('')}</div>`:''}${selected?.body.type==='video'&&selected.body.outputs.length?videoFrameTools(`/api/outputs/${selected.block_id}/0`):''}${selected?.body.outputs.length?outputSources(selected):''}${selected?.body.outputs.length?`<label class="hide-result"><input type="checkbox" data-hide-job="${selected.block_id}"> 隐藏当前生成结果</label>`:''}<div class="pin-toolbar"><span>PIN / 对比位</span>${card.type==='video'?`<label class="sync-pins-label" title="至少固定两个视频；联动播放、暂停、进度和倍速"><input type="checkbox" class="sync-pins" ${card.syncPinPlayback?'checked':''} ${pins.length<2?'disabled':''}> 同时播放</label>`:''}<input class="pin-limit" aria-label="对比位数量" type="number" min="0" max="8" value="${card.pinLimit ?? 2}"><button class="quiet pin-current" ${selected?.body.outputs.length?'':'disabled'}>＋ 固定当前</button></div>${pins.length?`<div class="pinned-results">${pins.map(h=>`<div data-pinned-job="${h.block_id}">${jobMedia(h,0,false,false)}<button class="quiet" data-unpin="${h.block_id}" title="取消固定">✕</button></div>`).join('')}</div>`:''}<div class="history-heading"><span>生成历史 / ${rows.length}</span><small>最新在左</small></div><div class="history-cost-summary">${esc(costTotals(allRows))} · 云端费用未知 ${allRows.filter(h=>h.body.provider==='service-inference'&&!h.body.cost).length} 条（含隐藏记录）</div><div class="history-strip">${rows.map(h=>`<button data-history="${h.block_id}" class="${h===selected?'selected':''}" title="${esc(jobLabel(h.body))} · ${date(h.createtime)}">${h.body.outputs.length?jobMedia(h,0,true):`<span>${esc(jobLabel(h.body))}</span>`}</button>`).join('') || '<small>还没有生成记录</small>'}</div><details class="hidden-history" ${card.hiddenOpen?'open':''}><summary>已隐藏 / ${hiddenRows.length}</summary><div class="hidden-items">${hiddenRows.map(h=>`<div class="hidden-item">${jobMedia(h,0,false,false)}<small>${esc(h.body.model)} · ${date(h.createtime)}</small><button data-restore-job="${h.block_id}">恢复到生成历史</button></div>`).join('')||'<p>没有隐藏的结果</p>'}</div></details><details class="history-details" ${card.detailsOpen?'open':''}><summary>生成信息${selected?' · '+esc(jobLabel(selected.body)):''}</summary>${selected?`<dl><dt>模型</dt><dd>${esc(selected.body.model)}</dd><dt>创建时间</dt><dd>${date(selected.createtime)}</dd><dt>参数</dt><dd>${esc(parameterSummary(selected.body))}</dd>${selected.body.model==='z-image'?`<dt>CFG</dt><dd>${selected.body.params.cfg ?? 4}</dd><dt>反向提示词</dt><dd>${esc(selected.body.params.negative_prompt || '未填写')}</dd>`:''}<dt>耗时</dt><dd title="${selected.body.elapsed_ms!=null?esc(selected.body.elapsed_ms+' 毫秒'):''}">${formatDuration(selected.body.elapsed_ms)}</dd><dt>费用</dt><dd>${esc(costText(selected.body))}${selected.body.provider==='service-inference'&&selected.body.type==='video'&&selected.body.remote_task_id?` <button class="quiet query-cost" data-cost-job="${selected.block_id}" ${['submitting','queued','running'].includes(selected.body.status)?'disabled':''}>查询费用</button>`:''}</dd><dt>Tokens / 用量</dt><dd>${selected.body.usage.tokens ?? '未提供'}</dd><dt>提示词</dt><dd>${esc(selected.body.params.prompt)}</dd>${selected.body.provider==='service-inference'?`<dt>使用 Key</dt><dd>${esc(selected.body.credential_name||'原有 Key')}</dd><dt>结果保存位置</dt><dd>${esc(selected.body.output_storage==='cloud'?'云存储 · '+(selected.body.storage_profile_name||'已选配置'):'本机')}</dd><dt>云端任务 ID</dt><dd>${esc(selected.body.remote_task_id||'同步图片请求')}</dd><dt>服务用量</dt><dd>${esc(JSON.stringify(selected.body.usage))}</dd><dt>参考 URL</dt><dd>${esc(['first_frame','last_frame','image_urls','video_urls','audio_urls'].map(k=>selected.body.params[k]||'').filter(Boolean).join('\n')||'无')}</dd>`:''}${selected.body.error?`<dt>错误</dt><dd>${esc(selected.body.error)}</dd>`:''}</dl>${generationTimeline(selected.body)}<div class="history-materials-heading">本次使用素材 · ${(selected.body.refs || []).length}</div>${historyMaterials(selected.body)}<button class="quiet reuse-params" data-job="${selected.block_id}">复用这次参数</button>`:'<p>选择一条历史查看模型、参数和用量。</p>'}</details>`;
+    el.innerHTML = `<div class="result-stage" ${transferLabel(selected?.body)?'hidden':''}>${selected?.body.enhanced_prompt?`<textarea aria-label="增强后的提示词" readonly rows="9">${esc(selected.body.enhanced_prompt)}</textarea>`:selected?.body.outputs.length ? jobMedia(selected,0,false,false) : `<div class="result-placeholder"><span>${card.type==='image'?'◧':card.type==='audio'?'♫':'▷'}</span><p>${selected ? esc(selected.body.provider==='service-inference'&&['submitting','queued','running'].includes(selected.body.status)?cloudPhase(selected.body):jobLabel(selected.body)) : '你的下一帧，从这里诞生'}</p></div>`}</div>${selected?.body.enhanced_prompt?'<button type="button" class="quiet" data-copy-enhanced>复制增强提示词</button>':''}${selected?.body.outputs.length?materialHandle('output:'+selected.block_id+':0'):''}${draftAction}${pendingOutputSources(selected)||pendingOutputSources(active)}${selected?.body.outputs.length>1&&(selected.body.type!=='video'||selected.body.params.h3_upscale>1)?`<div class="group-output-heading">${selected.body.type==='audio'?'分轨音频':selected.body.type==='image'?'组图 · '+selected.body.outputs.length+' 张，点击查看':'超分成片 / 原始视频'}</div><div class="group-outputs">${selected.body.outputs.map((_,i)=>`<div>${jobMedia(selected,i,false,false)}<small>第 ${i+1} ${selected.body.type==='audio'?'轨':'张'}</small></div>`).join('')}</div>`:''}${selected?.body.type==='video'&&selected.body.outputs.length?videoFrameTools(`/api/outputs/${selected.block_id}/0`):''}${selected?.body.outputs.length?outputSources(selected):''}${selected?.body.outputs.length?`<label class="hide-result"><input type="checkbox" data-hide-job="${selected.block_id}"> 隐藏当前生成结果</label>`:''}<div class="pin-toolbar"><span>PIN / 对比位</span>${card.type==='video'?`<label class="sync-pins-label" title="至少固定两个视频；联动播放、暂停、进度和倍速"><input type="checkbox" class="sync-pins" ${card.syncPinPlayback?'checked':''} ${pins.length<2?'disabled':''}> 同时播放</label>`:''}<input class="pin-limit" aria-label="对比位数量" type="number" min="0" max="8" value="${card.pinLimit ?? 2}"><button class="quiet pin-current" ${selected?.body.outputs.length?'':'disabled'}>＋ 固定当前</button></div>${pins.length?`<div class="pinned-results">${pins.map(h=>`<div data-pinned-job="${h.block_id}">${jobMedia(h,0,false,false)}<button class="quiet" data-unpin="${h.block_id}" title="取消固定">✕</button></div>`).join('')}</div>`:''}<div class="history-heading"><span>生成历史 / ${rows.length}</span><small>最新在左</small></div><div class="history-cost-summary">${esc(costTotals(allRows))} · 云端费用未知 ${allRows.filter(h=>h.body.provider==='service-inference'&&!h.body.cost).length} 条（含隐藏记录）</div><div class="history-strip">${rows.map(h=>`<button data-history="${h.block_id}" class="${h===selected?'selected':''}" title="${esc(jobLabel(h.body))} · ${date(h.createtime)}">${h.body.outputs.length?jobMedia(h,0,true):`<span>${esc(jobLabel(h.body))}</span>`}</button>`).join('') || '<small>还没有生成记录</small>'}</div><details class="hidden-history" ${card.hiddenOpen?'open':''}><summary>已隐藏 / ${hiddenRows.length}</summary><div class="hidden-items">${hiddenRows.map(h=>`<div class="hidden-item">${jobMedia(h,0,false,false)}<small>${esc(h.body.model)} · ${date(h.createtime)}</small><button data-restore-job="${h.block_id}">恢复到生成历史</button></div>`).join('')||'<p>没有隐藏的结果</p>'}</div></details><details class="history-details" ${card.detailsOpen?'open':''}><summary>生成信息${selected?' · '+esc(jobLabel(selected.body)):''}</summary>${selected?`<dl><dt>模型</dt><dd>${esc(selected.body.model)}</dd><dt>创建时间</dt><dd>${date(selected.createtime)}</dd><dt>参数</dt><dd>${esc(parameterSummary(selected.body))}</dd>${selected.body.model==='z-image'?`<dt>CFG</dt><dd>${selected.body.params.cfg ?? 4}</dd><dt>反向提示词</dt><dd>${esc(selected.body.params.negative_prompt || '未填写')}</dd>`:''}<dt>耗时</dt><dd title="${selected.body.elapsed_ms!=null?esc(selected.body.elapsed_ms+' 毫秒'):''}">${formatDuration(selected.body.elapsed_ms)}</dd><dt>费用</dt><dd>${esc(costText(selected.body))}${selected.body.provider==='service-inference'&&selected.body.type==='video'&&selected.body.remote_task_id?` <button class="quiet query-cost" data-cost-job="${selected.block_id}" ${['submitting','queued','running'].includes(selected.body.status)?'disabled':''}>查询费用</button>`:''}</dd><dt>Tokens / 用量</dt><dd>${selected.body.usage.tokens ?? '未提供'}</dd><dt>提示词</dt><dd>${esc(selected.body.params.prompt)}</dd>${selected.body.provider==='service-inference'?`<dt>使用 Key</dt><dd>${esc(selected.body.credential_name||'原有 Key')}</dd><dt>结果保存位置</dt><dd>${esc(selected.body.output_storage==='cloud'?'云存储 · '+(selected.body.storage_profile_name||'已选配置'):'本机')}</dd><dt>云端任务 ID</dt><dd>${esc(selected.body.remote_task_id||(selected.body.type==='audio'?'同步音频请求':'同步图片请求'))}</dd><dt>服务用量</dt><dd>${esc(JSON.stringify(selected.body.usage))}</dd><dt>参考 URL</dt><dd>${esc(['first_frame','last_frame','image_urls','video_urls','audio_urls'].map(k=>selected.body.params[k]||'').filter(Boolean).join('\n')||'无')}</dd>`:''}${selected.body.error?`<dt>错误</dt><dd>${esc(selected.body.error)}</dd>`:''}</dl>${generationTimeline(selected.body)}<div class="history-materials-heading">本次使用素材 · ${(selected.body.refs || []).length}</div>${historyMaterials(selected.body)}<button class="quiet reuse-params" data-job="${selected.block_id}">复用这次参数</button>`:'<p>选择一条历史查看模型、参数和用量。</p>'}</details>`;
     for(const node of el.querySelectorAll('[data-pinned-job]')){const previous=savedPins.get(node.dataset.pinnedJob);if(previous){node.replaceWith(previous.node);const video=previous.node.querySelector('video');if(previous.playing&&video?.paused)pinAction(video,'play',()=>video.play());}}
     refreshDraftExpiry();
     paintGenerationFeedback(card.id);
@@ -1117,7 +1175,7 @@
     return totals.size ? '已知费用 '+[...totals].map(([c,n])=>`${c} ${n.toFixed(6).replace(/0+$/,'').replace(/\.$/,'')}`).join(' / ') : '暂无已知费用';
   }
   const spending=document.createElement('dialog');spending.id='spending-dialog';
-  spending.innerHTML='<div class="dialog-heading"><h2>历史生成 · 费用汇总</h2><button class="quiet spending-close" aria-label="关闭">✕</button></div><p>当前项目全部生成记录，包含已隐藏结果和已移除卡片的历史。按币种分别汇总服务返回的费用；未提供费用的记录不计为零元。本地生成的电费和设备成本未统计。</p><div class="spending-actions"><a href="https://console.service-inference.ai/logs" target="_blank" rel="noopener">打开服务商日志</a><button class="quiet" id="spending-import">导入费用账单</button><input hidden type="file" id="spending-file" accept=".ndjson,.jsonl"><small>在控制台「下载 → NDJSON」，按视频任务 ID 精确回填费用；新图片按请求 ID 匹配。</small></div><div class="spending-filters"><label>查询<input id="spending-search" placeholder="模型、Key、提示词、任务 ID"></label><label>类型<select id="spending-type"><option value="">全部</option><option value="video">视频</option><option value="image">图片</option></select></label><label>状态<select id="spending-status"><option value="">全部</option><option value="completed">已完成</option><option value="failed">失败</option><option value="running">生成中</option><option value="queued">排队中</option><option value="submitting">提交中</option><option value="cancelled">已停止</option></select></label><label>开始日期<input type="date" id="spending-from"></label><label>结束日期<input type="date" id="spending-to"></label></div><p id="spending-summary" aria-live="polite"></p><div id="spending-models"></div><div class="spending-table"><table><thead><tr><th>创建时间</th><th>模型 / Key</th><th>状态 / 参数</th><th>费用</th><th>操作</th></tr></thead><tbody id="spending-rows"></tbody></table></div><p id="spending-notice" role="status"></p>';
+  spending.innerHTML='<div class="dialog-heading"><h2>历史生成 · 费用汇总</h2><button class="quiet spending-close" aria-label="关闭">✕</button></div><p>当前项目全部生成记录，包含已隐藏结果和已移除卡片的历史。按币种分别汇总服务返回的费用；未提供费用的记录不计为零元。本地生成的电费和设备成本未统计。</p><div class="spending-actions"><a href="https://console.service-inference.ai/logs" target="_blank" rel="noopener">打开服务商日志</a><button class="quiet" id="spending-import">导入费用账单</button><input hidden type="file" id="spending-file" accept=".ndjson,.jsonl"><small>在控制台「下载 → NDJSON」，按视频任务 ID 精确回填费用；新图片按请求 ID 匹配。</small></div><div class="spending-filters"><label>查询<input id="spending-search" placeholder="模型、Key、提示词、任务 ID"></label><label>类型<select id="spending-type"><option value="">全部</option><option value="video">视频</option><option value="image">图片</option><option value="audio">音频</option></select></label><label>状态<select id="spending-status"><option value="">全部</option><option value="completed">已完成</option><option value="failed">失败</option><option value="running">生成中</option><option value="queued">排队中</option><option value="submitting">提交中</option><option value="cancelled">已停止</option></select></label><label>开始日期<input type="date" id="spending-from"></label><label>结束日期<input type="date" id="spending-to"></label></div><p id="spending-summary" aria-live="polite"></p><div id="spending-models"></div><div class="spending-table"><table><thead><tr><th>创建时间</th><th>模型 / Key</th><th>状态 / 参数</th><th>费用</th><th>操作</th></tr></thead><tbody id="spending-rows"></tbody></table></div><p id="spending-notice" role="status"></p>';
   $('#studio').append(spending);
   const spendingButton=document.createElement('button');spendingButton.className='quiet';spendingButton.textContent='生成记录 / 费用汇总';$('.canvas-bottom').prepend(spendingButton);
   spendingButton.onclick=()=>{spending.showModal();renderSpending();};
@@ -1198,7 +1256,7 @@
   $('#queue-items').ondrop=event=>{if(!queueDrag)return;event.preventDefault();const id=queueDrag,target=event.target.closest('[data-queue-job]')?.dataset.queueJob;queueDrag=null;moveQueue(id,target);};
   $('#queue-items').ondragend=()=>{queueDrag=null;renderQueue();};
   function cardName(card) {
-    return card.title?.trim() || (card.type==='asset'||card.type==='chat' ? card.name : '') || ({image:'图片生成',video:'视频生成',chat:'评论区',asset:'素材'}[card.type]+' · '+card.id.slice(0,6).toUpperCase());
+    return card.title?.trim() || (card.type==='asset'||card.type==='chat' ? card.name : '') || ({image:'图片生成',video:'视频生成',audio:'音频生成',chat:'评论区',asset:'素材'}[card.type]+' · '+card.id.slice(0,6).toUpperCase());
   }
   function describeMedia(media) {
     const candidates=commentMaterials().filter(m=>m.source===media.source && (m.source==='url'?m.url===media.url:m.id===media.id) && (m.source!=='output'||m.index===media.index));
@@ -1220,7 +1278,7 @@
   function commentMaterials(target) {
     const result=[];
     for(const card of cards())if(card.type==='asset'&&/^(image|video)\//.test(card.mime))result.push({source:card.storage==='cloud'?'cloud':'asset',id:card.asset_id,url:card.storage==='cloud'?card.url:'/api/assets/'+card.asset_id,mime:card.mime,name:cardName(card)});
-    for(const job of state.history.filter(h=>h.body.status==='completed'&&cards().some(c=>c.id===h.body.card_id)))for(const [index] of job.body.outputs.entries())result.push({source:'output',id:job.block_id,index,url:outputUrl(job,index),mime:job.body.type==='image'?'image/png':'video/mp4',name:cardName(cardById(job.body.card_id))+' · '+date(job.createtime)+' · 结果 '+(index+1)+' ['+job.block_id.slice(0,6).toUpperCase()+']'});
+    for(const job of state.history.filter(h=>h.body.type!=='audio'&&h.body.status==='completed'&&cards().some(c=>c.id===h.body.card_id)))for(const [index] of job.body.outputs.entries())result.push({source:'output',id:job.block_id,index,url:outputUrl(job,index),mime:job.body.type==='image'?'image/png':'video/mp4',name:cardName(cardById(job.body.card_id))+' · '+date(job.createtime)+' · 结果 '+(index+1)+' ['+job.block_id.slice(0,6).toUpperCase()+']'});
     for(const card of cards())if(card.type==='chat'&&card.id!==target?.id)for(const a of window.directorComments.outputs(card.chat_id))result.push({...a,name:cardName(card)+' · '+a.commentLabel+' · '+a.name+(a.review?.kind==='video'?' · 原片 '+a.review.start.toFixed(2)+'–'+a.review.end.toFixed(2)+' s':'')});
     if(target){const linked=upstreamMaterials(target).filter(m=>m.attachment).map(m=>({...m.attachment,name:'已关联 · '+m.name}));return [...linked,...result];}
     return result;
@@ -1277,7 +1335,7 @@
         else d.steps=d.standard_steps||20;
       }
       if(key==='h3_two_stage' && event.target.checked && d.turbo_mode){d.turbo_mode=false;d.steps=d.standard_steps||20;}
-      d[key]=event.target.type==='checkbox'?event.target.checked:['h3_sampling','model','prompt','negative_prompt','size','resolution','ratio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','quality','background','aliyun_task_type'].includes(key)?event.target.value:Number(event.target.value);
+      d[key]=event.target.type==='checkbox'?event.target.checked:['h3_sampling','model','prompt','negative_prompt','size','resolution','ratio','image_urls','video_urls','audio_urls','first_frame','last_frame','output_format','optimize_mode','quality','background','aliyun_task_type','character_orientation','prompt_expansion_mode','source_task_id','target_language'].includes(key)?event.target.value:Number(event.target.value);
       changed();updateGenerationSummary(card);updateH3Output(card,el);if(['image_urls','video_urls','audio_urls','first_frame','last_frame'].includes(key))refreshReferenceMentions(card,el,key);if(['width','height'].includes(key))updateSizeFeedback(card);
     }
   });
@@ -1304,7 +1362,6 @@
     if(event.target.dataset.hideJob){const id=event.target.dataset.hideJob;card.hiddenJobs=[...new Set([...(card.hiddenJobs||[]),id])];card.pins=(card.pins||[]).filter(p=>p!==id);if(card.selected===id)delete card.selected;renderResults(card);changed();}
     if(event.target.classList.contains('sync-pins')){card.syncPinPlayback=event.target.checked;changed();if(card.syncPinPlayback)startPins(card);}
     if(event.target.classList.contains('pin-limit')){card.pinLimit=Math.max(0,Math.min(8,Number(event.target.value)||0));card.pins=(card.pins||[]).slice(0,card.pinLimit);changed();renderResults(card);}
-    if(event.target.classList.contains('cloud-upload')){await addCloudReferences(card,event.target.dataset.cloudField,[...event.target.files]);return;}
     if(event.target.classList.contains('ref-upload')){await addReferences(card,[...event.target.files]);}
   });
   $('#canvas-world').addEventListener('toggle',event=>{if(event.target.isConnected&&event.target.classList.contains('hidden-history')){cardById(event.target.closest('[data-card]').dataset.card).hiddenOpen=event.target.open;}if(event.target.isConnected&&event.target.classList.contains('history-details')){const card=cardById(event.target.closest('[data-card]').dataset.card);card.detailsOpen=event.target.open;}},true);
@@ -1314,6 +1371,12 @@
     if(button.hasAttribute('data-card-layout')){
       if(window.directorPublicShare||state.project?.permission&&!['owner','editor','admin'].includes(state.project.permission.role))return;
       card.w=card.w>=760?480:920;position(card,el);renderConnections();changed();return;
+    }
+    if(button.hasAttribute('data-copy-enhanced')){
+      const result=el.querySelector('.result-stage textarea');
+      if(result)try{await navigator.clipboard.writeText(result.value);tell('增强提示词已复制');}
+      catch{result.focus();result.select();tell('请复制已选中的提示词');}
+      return;
     }
     if(button.hasAttribute('data-edit-dimensions')){
       const field=el.querySelector('.parameter-grid :is(select,input:not([type=checkbox])):enabled:not([readonly])');
@@ -1338,7 +1401,7 @@
       return;
     }
     if(button.dataset.cloudRetry){const retry=cloudRetries.get(card.id+':'+button.dataset.cloudRetry);if(retry)await addCloudReferences(card,button.dataset.cloudRetry,[retry.file]);return;}
-    if(button.dataset.cloudUpload){button.closest('.cloud-ref-zone').querySelector('input').click();return;}
+    if(button.dataset.cloudUpload){chooseCloudReferences(card,button);return;}
     if(button.dataset.useMaterial){await useMaterial(card,button.dataset.useMaterial);return;}
     if(button.classList.contains('choose-ref'))el.querySelector('.ref-upload').click();
     if(button.dataset.mode){if(!state.models.find(m=>m.id===card.model)?.modes.includes(button.dataset.mode))return;card.mode=button.dataset.mode;draft(card);renderCard(card);changed();}
@@ -1347,7 +1410,7 @@
     if(button.dataset.unpin){card.pins=card.pins.filter(id=>id!==button.dataset.unpin);renderResults(card);changed();}
     if(button.classList.contains('pin-current')){const selected=card.selected||state.history.find(h=>h.body.card_id===card.id&&!(card.hiddenJobs||[]).includes(h.block_id))?.block_id;card.pins||=[];if(card.pins.includes(selected))return;if(card.pins.length>=(card.pinLimit??2)){tell('对比位已满，可增加数量或取消已有固定。');return;}card.pins.push(selected);renderResults(card);changed();}
     if(button.dataset.removeRef!==undefined){draft(card).refs.splice(Number(button.dataset.removeRef),1);renderCard(card);changed();}
-    if(button.classList.contains('reuse-params')){const h=state.history.find(h=>h.block_id===button.dataset.job);const source=h.body.model.startsWith('si:')?'cloud':'local';if(window.directorCloud&&source==='local'){tell('请在桌面端复用本地显卡参数');return;}card.model_source=source;card.model=h.body.model;card.mode=h.body.mode;card.drafts[card.mode]={...h.body.params,model:h.body.model,refs:[...h.body.refs],ref_info:h.body.ref_info||{}};renderCard(card);changed();}
+    if(button.classList.contains('reuse-params')){const h=state.history.find(h=>h.block_id===button.dataset.job);const source=h.body.model.startsWith('si:')?'cloud':'local';if(window.directorCloud&&source==='local'){tell('请在桌面端复用本地显卡参数');return;}if(h.body.params?.source_task_id&&h.body.credential_id)card.credential_id=h.body.credential_id;card.model_source=source;card.model=h.body.model;card.mode=h.body.mode;card.drafts[card.mode]={...h.body.params,model:h.body.model,refs:[...h.body.refs],ref_info:h.body.ref_info||{}};renderCard(card);changed();}
     const draftJobId = button.dataset.finishDraft;
     if (draftJobId || button.classList.contains('generate')) {
       if (generationFeedback.get(card.id)?.pending) return;
@@ -1370,6 +1433,13 @@
         const params = draftJob
           ? {model: draftJob.body.model, draft_job_id: draftJobId, resolution: finalResolution}
           : {...structuredClone(draft(card)), credential_id: card.credential_id, mode: card.mode};
+        // Switching providers may hide references. Keep them in the saved
+        // draft, but never send hidden media to the newly selected model.
+        if(!draftJob && params.model?.startsWith('si:')){
+          for(const field of ['image_urls','video_urls','audio_urls','first_frame','last_frame','source_task_id']){
+            if(!el.querySelector('[data-field="'+field+'"]'))delete params[field];
+          }
+        }
         const row = await request(`/api/projects/${project.block_id}/generate`, {
           ...params, card_id: card.id, request_id: uid(), output_storage: outputStorage
         });
@@ -1619,10 +1689,42 @@
     finally{importing=false;$('#add-assets').disabled=false;$('#asset-upload').value='';}
   }
   const cloudRetries=new Map();
+  // Keep the picker outside the canvas so a save or collaboration refresh cannot replace it.
+  const cloudPicker = document.createElement('input');
+  cloudPicker.type = 'file';
+  cloudPicker.id = 'cloud-reference-picker';
+  cloudPicker.hidden = true;
+  document.body.append(cloudPicker);
+  function chooseCloudReferences(card, button) {
+    const project = state.project, {id, model, mode} = card, key = button.dataset.cloudUpload;
+    cloudPicker.accept = button.dataset.cloudAccept;
+    cloudPicker.multiple = button.hasAttribute('data-cloud-multiple');
+    cloudPicker.value = '';
+    cloudPicker.onchange = async () => {
+      const files = [...cloudPicker.files];
+      cloudPicker.value = '';
+      cloudPicker.onchange = null;
+      if (!files.length) return;
+      const currentCard = () => state.project === project && cardById(id);
+      if (!currentCard()) return;
+      if (window.directorEditing && !await window.directorEditing.claim('card:' + id)) {
+        tell('未取得此卡片的编辑权限，请重试');
+        return;
+      }
+      const current = currentCard();
+      if (current?.model !== model || current?.mode !== mode) {
+        tell('项目或卡片模式已切换，请重新选择文件');
+        return;
+      }
+      await addCloudReferences(current, key, files);
+    };
+    cloudPicker.oncancel = () => { cloudPicker.onchange = null; };
+    cloudPicker.click();
+  }
   async function addCloudReferences(card,key,files){
     if(importing||!files.length)return;
     const d=draft(card),project=state.project,mode=card.mode,model=card.model,spec=state.models.find(m=>m.id===model);
-    const single=['first_frame','last_frame'].includes(key)||((spec.video_api==='wan'||['kling','aliyun-video'].includes(spec.native_api))&&mode==='edit'&&key==='video_urls');
+    const single=['first_frame','last_frame'].includes(key)||(spec.type==='audio'&&(mode!=='reference'||key!=='audio_urls'))||((spec.video_api==='wan'||['kling','aliyun-video'].includes(spec.native_api))&&mode==='edit'&&key==='video_urls');
     const kind=(cloudReferenceFields[key]||'image')+'/';
     if(files.some(f=>!f.type.startsWith(kind))){tell('请选择对应类型的素材');return;}
     const countError=single?(files.length>1?'此字段最多 1 项素材':''):cloudReferenceCountError(spec,mode,d,key,files.length);
@@ -1672,7 +1774,7 @@
   });
   $('#canvas-world').addEventListener('error',event=>{const el=event.target.closest('.asset-card');if(el)el.querySelector('.media-error').hidden=false;},true);
   $('#add-chat').onclick=async()=>{const b=$('#add-chat');b.disabled=true;try{await addChat();}catch(e){tell(e.message);}finally{b.disabled=false;}};
-  $('#add-image').onclick=()=>addCard('image');$('#add-video').onclick=()=>addCard('video');
+  $('#add-image').onclick=()=>addCard('image');$('#add-video').onclick=()=>addCard('video');$('#add-audio').onclick=()=>addCard('audio');
   $('.studio-brand').onclick=event=>{event.preventDefault();dashboard().catch(e=>tell(e.message));};
   const generationChat = $('#generation-chat');
   const chatForm = $('#generation-chat-form');
@@ -1791,6 +1893,7 @@
     const keys=(inventory?.keys||[]).filter(key=>inventory.enabled_key_ids?.includes(key.id));
     const choices = [];
     for(const model of state.models){
+      if(model.type==='audio'||model.output_type==='text'||model.h3_regeneration)continue;
       if(source&&sourceForModel(model)!==source)continue;
       const compatible = model.provider==='service-inference'?keys.filter(key=>model.credential_ids?.includes(key.id)):[null];
       for(const key of compatible)choices.push({model,key});
@@ -2094,16 +2197,16 @@
     if(refs.length>limit)throw Error(`所选模型最多支持 ${limit} 项参考素材`);
     if(refs.some(ref=>!acceptsReference(config,ref.mime)))throw Error('所选模型不支持本轮的素材类型');
     if(model.type==='image'&&cloud&&mode==='reference'&&refs.length<2)throw Error('这个模型的多图融合模式至少需要两张图');
-    if(model.remote_model==='minimax-h3'&&kinds.every(kind=>kind==='audio')&&kinds.length)throw Error('H3 音频参考须搭配图片或视频');
+    if((model.video_api==='h3'||model.remote_model==='minimax-h3')&&kinds.every(kind=>kind==='audio')&&kinds.length)throw Error('H3 音频参考须搭配图片或视频');
     const counts={image:0,video:0,audio:0};
     const tokens=new Map();
     const cloudFields={image:'image_urls',video:'video_urls',audio:'audio_urls'};
-    const referenceField=(kind,index)=>(kling||aliyun)&&model.type==='video'&&mode==='image'?(index?'last_frame':'first_frame'):cloudFields[kind];
+    const referenceField=(kind,index)=>usesCloudFrames(model)&&model.type==='video'&&mode==='image'?(index?'last_frame':'first_frame'):cloudFields[kind];
     for(const [index,ref] of refs.entries()){
       const kind=kinds[index], number=++counts[kind];
       const maximum=kling&&model.type==='video'&&mode==='image'&&kind==='image'?(model.kling_last_frame?2:1):referenceTypeLimit(model,kind)??limit;
       if(number>maximum)throw Error(`${chatMediaKinds[kind]}参考最多 ${maximum} 项`);
-      const token=kling?'@'+(model.type==='video'&&mode==='image'?(index?'last_frame_1':'first_frame_1'):kind+'_'+number):model.id==='minimax-h3-ref2va'||model.remote_model==='minimax-h3'?'<'+{image:'Picture',video:'Video',audio:'Audio'}[kind]+' '+number+'>':
+      const token=kling?'@'+(model.type==='video'&&mode==='image'?(index?'last_frame_1':'first_frame_1'):kind+'_'+number):model.id==='minimax-h3-ref2va'||model.video_api==='h3'||model.image_api==='minimax'||model.remote_model==='minimax-h3'?'<'+{image:'Picture',video:'Video',audio:'Audio'}[kind]+' '+number+'>':
         aliyun?aliyunReferenceToken(model,{image:'Image',video:'Video',audio:'Audio'}[kind],number,referenceField(kind,index)):
         cloud&&model.type==='image'?'图'+number:
         cloud?'@'+{image:'Image',video:'Video',audio:'Audio'}[kind]+number:

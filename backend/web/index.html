@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101010">
   <title>Hotpoor Director · 导演工作站</title>
-  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=20261217-viewport">
+  <link rel="icon" href="/static/brand/favicon-black.png" type="image/png"><link rel="apple-touch-icon" href="/static/brand/apple-touch-icon.png"><link rel="stylesheet" href="/static/style.css?v=20261217-media">
   <link rel="stylesheet" href="/static/dialogs.css?v=staged-generation">
   <link rel="stylesheet" href="/static/timeline.css">
   <link rel="stylesheet" href="/static/album.css">
@@ -82,6 +82,10 @@
           <button role="menuitem" tabindex="-1" id="add-video">
             <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1" y="3.5" width="9" height="9" rx="1.5"/><path d="m10 6 5-2.5v9L10 10z"/></svg>
             视频卡片
+          </button>
+          <button role="menuitem" tabindex="-1" id="add-audio">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 7v2m3-5v8m3-10v12m3-9v6m3-4v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            音频卡片
           </button>
         </div>
         <button id="add-chat" class="quiet">＋ 评论区</button>
@@ -188,22 +192,24 @@
   <script src="/static/storage.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
   <script src="/static/vendor/marked.umd.js"></script>
+  <script src="/static/audio-preview.js?v=20261217-media"></script>
   <script src="/static/video-preview.js?v=20261130-timeline-poster"></script>
   <script src="/static/media-review.js"></script>
   <script src="/static/comments.js"></script>
   <script src="/static/dialogs.js?v=staged-generation"></script>
   <script src="/static/live-merge.js"></script>
   <script src="/static/canvas-dialogue.js?v=canvas-materials"></script>
-  <script src="/static/studio.js?v=20261217-viewport"></script>
+  <script src="/static/canvas-viewport.js?v=20261217"></script>
+  <script src="/static/studio.js?v=20261217-media"></script>
   <script src="/static/speech.js"></script>
   <script src="/static/timeline.js?v=20261130-timeline-poster"></script>
-  <script src="/static/album.js?v=20261217-toolbar"></script>
+  <script src="/static/album.js?v=20261217-media"></script>
   <script src="/static/screenshot-settings.js"></script>
   <script src="/static/comfy-settings.js"></script>
-  <script src="/static/inference-settings.js"></script><script src="/static/management-settings.js"></script>
+  <script src="/static/inference-settings.js?v=20261217-media"></script><script src="/static/management-settings.js"></script>
   <script src="/static/preview.js"></script>
   <script src="/static/sync.js"></script><script src="/static/sync-queue.js"></script>
-  <script src="/static/collaboration.js?v=20261217-toolbar"></script>
+  <script src="/static/collaboration.js?v=20261217-media"></script>
   <script src="/static/presentation.js?v=20261217-viewport"></script>
   <script src="/static/live-editing.js?v=20261217-viewport"></script>
   <script src="/static/dialogue-settings.js"></script>

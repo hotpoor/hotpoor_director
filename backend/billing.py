@@ -74,6 +74,78 @@ def summarize(rows):
             'totals': {k: str(v) for k, v in totals.items()}, 'by_model': list(groups.values())}
 
 
+def _generation_routes():
+    """Only submission paths for the corresponding model can incur a job cost."""
+    from backend import aliyun_video, extra_video, kling_native, seed_audio, vendor_images
+    from backend.inference_models import MODELS
+
+    routes = {}
+    for model in MODELS:
+        remote = model['remote_model']
+        native = model.get('native_api')
+        if native == 'kling':
+            paths = {kling_native.submit_path(model, mode) for mode in model['modes']}
+            if model.get('draft_final_resolutions'):
+                paths.add(kling_native.submit_path(model, 'draft'))
+        elif native == 'aliyun-video':
+            paths = {aliyun_video.SUBMIT_PATH}
+        elif native == 'minimax':
+            path = extra_video.submit_path(model)
+            paths = {path}
+            # Both native operations send MiniMax-H3 but bill a distinct product.
+            for alias in ('MiniMax-H3', 'minimax-h3'):
+                routes[path, alias] = model
+        elif native == 'seed-audio':
+            paths = {seed_audio.SUBMIT_PATH}
+        elif model['type'] == 'video':
+            paths = {'/' + model['api_version'] + '/video/generate'}
+        elif model.get('image_api') in ('gemini', 'minimax'):
+            paths = {vendor_images.submit_path(model, mode) for mode in model['modes']}
+        elif model['type'] == 'image':
+            paths = {'/v1/images/generations'}
+            if model.get('image_api') in ('openai', 'grok'):
+                paths.add('/v1/images/edits')
+        else:
+            continue
+        for path in paths:
+            routes[path, remote] = model
+    return routes
+
+
+def _log_id(value):
+    if isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', value):
+        return value
+
+
+class _LogCharges(dict):
+    """Keep one charge per submission, with separate task and request lookups."""
+    def __init__(self):
+        super().__init__()
+        self.by_task = {}
+        self.by_request = {}
+
+    def add(self, model, task, request, cost):
+        key = (task or request, model)
+        if key in self and self[key] != cost:
+            raise ValueError('同一任务存在不同费用记录，请核对导出文件')
+        if request:
+            previous = self.by_request.get((request, model))
+            if previous and previous != (task, cost):
+                raise ValueError('同一请求存在不同任务或费用记录，请核对导出文件')
+            self.by_request[request, model] = (task, cost)
+        if task:
+            self.by_task[task, model] = cost
+        self[key] = cost
+
+    def match(self, model, task, request):
+        cost = self.by_task.get((task, model))
+        if cost:
+            return cost
+        logged_task, cost = self.by_request.get((request, model), (None, None))
+        if not task or not logged_task:
+            return cost
+
+
 def log_charges(text):
     """Read the console's NDJSON export, ignoring task polling records."""
     if not isinstance(text, str) or len(text.encode('utf-8')) > 5 * 1024 * 1024:
@@ -84,24 +156,30 @@ def log_charges(text):
         raise ValueError('请导入控制台「下载 → NDJSON」导出的完整日志文件') from None
     if len(records) > 10000:
         raise ValueError('单次最多导入 10000 条日志，请缩小导出日期范围')
-    charges = {}
+    routes = _generation_routes()
+    charges = _LogCharges()
     for record in records:
         if not isinstance(record, dict):
             raise ValueError('日志文件含有无效记录')
-        if record.get('method') != 'POST' or record.get('endpoint') not in ('/v1/video/generate', '/v2/video/generate', '/v1/images/generations'):
+        endpoint = record.get('endpoint')
+        remote = record.get('model')
+        if record.get('method') != 'POST' or not isinstance(endpoint, str) or not isinstance(remote, str):
             continue
+        model = routes.get((endpoint, remote))
         value = amount(record.get('cost'))
-        metadata = record.get('metadata')
-        task = metadata.get('taskId') if isinstance(metadata, dict) else None
-        request = record.get('requestId')
-        model = record.get('model')
-        if value is None or not isinstance(model, str):
+        if value is None or not model:
             continue
-        identifier = task if record['endpoint'].endswith('/video/generate') else request
-        if not isinstance(identifier, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', identifier):
+        task = None
+        if model['type'] == 'video' or model.get('native_api') == 'kling':
+            metadata = record.get('metadata')
+            if isinstance(metadata, dict):
+                task = _log_id(metadata.get('taskId'))
+            task = task or _log_id(record.get('taskId'))
+        request = _log_id(record.get('requestId'))
+        if not task and not request:
             continue
         cost = {'amount': str(value), 'currency': 'USD', 'source': 'provider_log'}
-        if isinstance(request, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,200}', request):
+        if request:
             cost['request_id'] = request
         bucket = record.get('dimensions', {}).get('bucket') if isinstance(record.get('dimensions'), dict) else None
         if isinstance(bucket, str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,100}', bucket):
@@ -110,8 +188,5 @@ def log_charges(text):
         if tokens is not None and tokens > 0:
             cost['video_tokens'] = str(tokens)
             cost['effective_per_1m_tokens'] = str(value * 1000000 / tokens)
-        key = (identifier, model)
-        if key in charges and charges[key] != cost:
-            raise ValueError('同一任务存在不同费用记录，请核对导出文件')
-        charges[key] = cost
+        charges.add(model['remote_model'], task, request, cost)
     return charges

@@ -30,6 +30,16 @@ app.whenReady().then(async()=>{
     await win.loadURL(origin);
     const js=async code=>{try{return await win.webContents.executeJavaScript(code,true);}catch(error){throw Error(error.message+' in '+code.slice(0,240));}};
     const wait=async code=>{for(let n=0;n<300;n++){if(await js(code))return;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out: '+code);};
+    // Opening a project resets local ownership even if the server still shows
+    // our lease. Keep the pointer over the card while its controls are rebuilt.
+    const editCard=async index=>{
+      const key=await js(`(()=>{
+        const card=document.querySelectorAll('[data-card]')[${index}];
+        card.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+        return 'card:'+card.dataset.card;
+      })()`);
+      await wait(`directorEditing.claim('${key}')`);
+    };
     await wait("document.querySelector('#login-panel h2').textContent==='创建第一个账号'");
     await js(`window.smokeApi=async(path,body)=>{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;};void 0;`);
     await js(`(async()=>{await smokeApi('/api/setup',{login:'cloud-ui',password:'cloud-ui-password-123'});await smokeApi('/api/login',{login:'cloud-ui',password:'cloud-ui-password-123'});await window.directorStudio.enter(await smokeApi('/api/me'));})()`);
@@ -44,15 +54,12 @@ app.whenReady().then(async()=>{
     })()`);
     await wait("!document.querySelector('#editor').hidden");
     await js("document.querySelector('#add-image').click();document.querySelector('#fit-cards').click()");
-    await js(`(async()=>{
-      const picker=document.querySelector('[data-model-source]');
-      const resource='card:'+picker.closest('[data-card]').dataset.card;
-      picker.focus();
-      if(!await directorEditing.claim(resource))throw Error('Could not edit the generation card');
+    await editCard(0);
+    await js(`(()=>{
       const input=document.querySelector('[data-model-source]');
       input.value='cloud';input.dispatchEvent(new Event('change',{bubbles:true}));
     })()`);
-    await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");
+    await editCard(0);
     await js(`(()=>{const model=document.querySelector('[data-field=model]');model.value='si:gpt-image-2.5-flare';model.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     await wait("!!document.querySelector('[data-field=quality]')");
     if(await js("!!document.querySelector('[data-field=watermark]')"))throw Error('Seedream parameter leaked');
@@ -65,7 +72,7 @@ app.whenReady().then(async()=>{
     await js(`directorStudio.openProject('${project.block_id}')`);
     await wait("document.querySelector('[data-field=quality]')?.value==='max'");
     if(await js("document.querySelector('[data-field=model]').value")!=='si:gpt-image-2.5-flare')throw Error('Model not restored');
-    await js("document.querySelector('[data-credential]').focus();directorEditing.claim('card:'+document.querySelector('[data-card]').dataset.card)");
+    await editCard(0);
     await js(`(()=>{const model=document.querySelector('[data-field=model]');model.value='si:gpt-image-1';model.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     if(await js("document.querySelector('[data-field=quality]').value")!=='auto')throw Error('Incompatible quality not reset');
     console.log('GPT image UI passed: AK selection, Flare max quality, formats/background/count, save/reopen, switching capabilities. No paid API calls.');

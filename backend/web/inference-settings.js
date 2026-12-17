@@ -48,7 +48,7 @@
     const result=await response.json();if(!response.ok)throw Error(result.error||'请求失败');return result;
   }
   function models(items=[],loaded=false){
-    document.querySelector('#inference-model-list').innerHTML=['image','video'].map(kind=>{const rows=items.filter(m=>m.type===kind);return `<section><h3>${kind==='image'?'图片生成':'视频生成'} · ${rows.length}</h3>${!loaded?'<p>查询后显示此 Key 的模型。</p>':rows.length?`<ul>${rows.map(m=>`<li><strong>${esc(m.name)}</strong><small>${esc(m.id)}</small><span>${m.integrated?'已接入工作台':'API 可见 · 工作台暂未接入'}</span></li>`).join('')}</ul>`:'<p>此 Key 的列表中没有此类模型。</p>'}</section>`;}).join('');
+    document.querySelector('#inference-model-list').innerHTML=['image','video','audio'].map(kind=>{const rows=items.filter(m=>m.type===kind);return `<section><h3>${kind==='image'?'图片生成':kind==='audio'?'音频生成':'视频生成'} · ${rows.length}</h3>${!loaded?'<p>查询后显示此 Key 的模型。</p>':rows.length?`<ul>${rows.map(m=>`<li><strong>${esc(m.name)}</strong><small>${esc(m.id)}</small><span>${m.integrated?'已接入工作台':'API 可见 · 工作台暂未接入'}</span></li>`).join('')}</ul>`:'<p>此 Key 的列表中没有此类模型。</p>'}</section>`;}).join('');
   }
   function edit(id,open=true){editing=id||'';const p=config.keys.find(k=>k.id===editing);form.elements.name.value=p?.name||'';hideKey();binding(p?.management_key_id);document.querySelector('#clear-inference').disabled=!p;models(p?.models,p?.models_loaded);placeEditor(editing,open);}
   function binding(selected){

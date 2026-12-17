@@ -1,4 +1,6 @@
 """service-inference model capabilities from the supplied API documents."""
+from backend import extra_video, seed_audio, vendor_images
+
 PROVIDER = 'service-inference'
 MODELS = []
 for remote, sizes, limit, extra_mode, fast, png in [
@@ -11,6 +13,12 @@ for remote, sizes, limit, extra_mode, fast, png in [
     ('dola-seedream-5-0-flash-260915', ['1K', '1.5K', '2K'], 10, 'edit', False, True),
     ('dola-seedream-5-0-flash-260915-ep', ['1K', '1.5K', '2K'], 10, 'edit', False, True),
     ('seedream-5-0-260128', ['2K', '3K', '4K'], 14, 'series', False, True),
+    ('seedream-4-5-251128-ep', ['2K', '4K'], 14, 'series', False, False),
+    ('seedream-5-0-260128-ep', ['2K', '3K', '4K'], 14, 'series', False, True),
+    ('seedream-5-0-lite-260128-ep', ['2K', '3K', '4K'], 14, 'series', False, True),
+    ('doubao-seedream-5-0-pro-260628', ['1K', '1.5K', '2K'], 10, 'edit', True, True),
+    ('doubao-seedream-5-0-flash-260915', ['1K', '1.5K', '2K'], 10, 'edit', False, True),
+    ('doubao-seedream-5-5-261028', ['1K', '1.5K', '2K'], 10, 'edit', False, True),
 ]:
     MODELS.append(dict(id='si:'+remote, remote_model=remote, name=remote, provider=PROVIDER,
         type='image', modes=['text','image','reference',extra_mode], sizes=sizes, ref_limit=limit,
@@ -23,10 +31,17 @@ for remote in [
     'gpt-image-2', 'gpt-image-2-2026-04-21',
     'gpt-image-2.5-sunburst', 'gpt-image-2.5-sunburst-2026-09-08',
     'gpt-image-2.5-flare', 'gpt-image-2.5-flare-2026-09-08',
+    'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
+    'gpt-image-2-req', 'gpt-image-2-quality', 'gpt-image-2-4k-req',
+    'gpt-image-2.5-flare-req', 'gpt-image-2.5-flare-quality',
+    'gpt-image-2.5-sunburst-req', 'gpt-image-2.5-sunburst-quality',
+    'gpt-image-2.6-flare-req', 'gpt-image-2.6-sunburst-req',
 ]:
     sizes = ['auto', '1024x1024', '1536x1024', '1024x1536']
     if remote.startswith('gpt-image-2'):
         sizes += ['1536x864', '864x1536', '2560x1440', '1440x2560']
+    if remote == 'gpt-image-2-4k-req':
+        sizes = ['3840x2160', '2160x3840']
     MODELS.append(dict(id='si:'+remote, remote_model=remote, name=remote+' · 云端', provider=PROVIDER,
         type='image', image_api='openai', modes=['text','image','reference','edit'], sizes=sizes,
         ref_limit=16, output_formats=['png','jpeg','webp'], optimize_modes=[],
@@ -35,6 +50,8 @@ for remote in [
 for remote, sizes, qualities in (
     ('grok-imagine-image', ['1k','2k'], []),
     ('grok-imagine-image-2.0', ['1k','1.5k','2k'], ['auto','low','medium']),
+    ('grok-imagine-image-req', ['1k','2k'], []),
+    ('grok-imagine-image-quality-req', ['1k','2k'], []),
 ):
     MODELS.append(dict(
         id='si:'+remote, remote_model=remote, name=remote, provider=PROVIDER,
@@ -54,8 +71,7 @@ for family in ('doubao', 'dreamina'):
         ('2-0-mini-260615-max', 15, False, seedance_20_refs),
         ('2-5-260628-max', 30, True, seedance_25_refs),
     ]
-    if family == 'dreamina':
-        variants.append(('2-5-flash-261115-max', 30, False, seedance_flash_refs))
+    variants.append(('2-5-flash-261115-max', 30, False, seedance_flash_refs))
     for suffix, max_duration, supports_4k, reference_limits in variants:
         remote=f'{family}-seedance-{suffix}'
         resolutions = ['480p', '720p']
@@ -140,4 +156,7 @@ for suffix, region in (('', '国际站'), ('-cn', '国内站')):
         sizes=['2k','4k','8k'], default_ratio='auto', ratios=['auto','16:9','9:16','1:1','4:3','3:4','3:2','2:3','21:9'],
         output_formats=['png'], ref_limit=10,
         note='TokenMart · 可灵原生生图。成片与参考图按平台规则计费。'))
+MODELS.extend(vendor_images.MODELS)
+MODELS.extend(extra_video.MODELS)
+MODELS.extend(seed_audio.MODELS)
 BY_ID = {model['id']: model for model in MODELS}

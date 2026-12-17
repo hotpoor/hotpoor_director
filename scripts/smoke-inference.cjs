@@ -26,10 +26,20 @@ app.whenReady().then(async()=>{
     const win=new BrowserWindow({width:1180,height:820,show:false,webPreferences:{contextIsolation:true,sandbox:true,backgroundThrottling:false}});
     win.webContents.on('console-message',(_event,level,message)=>{if(level>=3)console.error('Renderer:',message);});
     await win.webContents.session.cookies.set({url:origin,name:'director_bootstrap',value:'inference-ui-bootstrap',httpOnly:true,path:'/',sameSite:'strict'});
-    win.webContents.session.webRequest.onBeforeRequest({urls:['https://cdn.example.com/*']},(details,callback)=>callback({redirectURL:remoteImageURL}));
+    win.webContents.session.webRequest.onBeforeRequest({urls:['https://cdn.example.com/*','https://cdn.example/*']},(details,callback)=>callback({redirectURL:remoteImageURL}));
     await win.loadURL(origin);
     const js=async code=>{try{return await win.webContents.executeJavaScript(code,true);}catch(error){throw Error(error.message+' in '+code.slice(0,240));}};
     const wait=async code=>{for(let n=0;n<300;n++){if(await js(code))return;await new Promise(r=>setTimeout(r,100));}throw Error('Timed out: '+code);};
+    // Opening a project resets local ownership even if the server still shows
+    // our lease. Keep the pointer over the card while its controls are rebuilt.
+    const editCard=async index=>{
+      const key=await js(`(()=>{
+        const card=document.querySelectorAll('[data-card]')[${index}];
+        card.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+        return 'card:'+card.dataset.card;
+      })()`);
+      await wait(`directorEditing.claim('${key}')`);
+    };
     await wait("document.querySelector('#login-panel h2').textContent==='创建第一个账号'");
     await js(`window.smokeApi=async(path,body)=>{const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-XSRFToken':decodeURIComponent(document.cookie.split('; ').find(x=>x.startsWith('_xsrf=')).slice(6))},body:body===undefined?undefined:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(JSON.stringify(d));return d;};void 0;`);
     await js(`(async()=>{await smokeApi('/api/setup',{login:'cloud-ui',password:'cloud-ui-password-123'});await smokeApi('/api/login',{login:'cloud-ui',password:'cloud-ui-password-123'});await window.directorStudio.enter(await smokeApi('/api/me'));})()`);
@@ -281,7 +291,7 @@ app.whenReady().then(async()=>{
       if(!uploaded.url.startsWith('https://cdn.example.com/smoke/'+provider+'/'))throw Error('Missing confirmed public URL');
     }
     const stages=await js('progressStates');
-    if(!stages.some(s=>s.includes('校验 MD5')&&s.includes('100%'))||!stages.some(s=>s.includes('正在上传到云存储')&&s.includes('50%'))||!stages.some(s=>s.includes('确认文件与公网访问')))throw Error('Upload progress stages missing');
+    if(!stages.some(s=>s.includes('校验 MD5')&&s.includes('100%'))||!stages.some(s=>s.includes('正在上传到云存储')&&s.includes('50%'))||!stages.some(s=>s.includes('确认文件与读取策略')))throw Error('Upload progress stages missing');
     if(!await js("document.querySelector('#upload-progress').dataset.state==='done' && document.querySelector('#upload-progress-bar').value===100"))throw Error('Completion progress not visible');
     const storage=await js("smokeApi('/api/settings/storage')");
     if(Object.keys(storage.profiles).length!==3||JSON.stringify(storage).includes('fake-secret')||JSON.stringify(storage).includes('fake-access'))throw Error('Profile isolation/disclosure failed');
@@ -325,24 +335,36 @@ app.whenReady().then(async()=>{
     await js("document.querySelector('#close-inference-settings').click();document.querySelector('#new-project').click();document.querySelector('#project-form').elements.title.value='云端接口验证';document.querySelector('#project-form').requestSubmit()");
     await wait("!document.querySelector('#editor').hidden");
     await js("document.querySelector('#add-image').click();document.querySelector('#add-video').click();document.querySelector('#fit-cards').click()");
-    await js(`(async()=>{
-      for(const id of [...document.querySelectorAll('[data-model-source]')].map(input=>input.closest('[data-card]').dataset.card)){
-        const picker=()=>document.querySelector('[data-card="'+id+'"] [data-model-source]');
-        picker().focus();
-        if(!await directorEditing.claim('card:'+id))throw Error('Could not edit the generation card');
-        const input=picker();
+    for(const index of [0,1]){
+      await editCard(index);
+      await js(`(()=>{
+        const input=document.querySelectorAll('[data-card]')[${index}].querySelector('[data-model-source]');
         input.value='cloud';input.dispatchEvent(new Event('change',{bubbles:true}));
-      }
+      })()`);
+    }
+    await js(`window.selectCloud=(index,id)=>{const c=document.querySelectorAll('[data-card]')[index],s=c.querySelector('[data-field=model]');s.value=id;s.dispatchEvent(new Event('change',{bubbles:true}));};window.setCloud=(index,key,value)=>{const el=document.querySelectorAll('[data-card]')[index].querySelector('[data-field='+key+']');el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));};void 0;`);
+    await editCard(1);
+    await js("selectCloud(1,'si:dreamina-seedance-2-0-260128-max');setCloud(1,'prompt','电影镜头');");
+    await editCard(0);
+    await js("selectCloud(0,'si:dola-seedream-5-0-pro-260628');setCloud(0,'prompt','静物摄影');");
+    await js(`(async()=>{
+      const card=document.querySelectorAll('[data-card]')[0];
+      card.querySelector('[data-mode=image]').click();
+      const input=document.querySelector('#cloud-reference-picker'),dt=new DataTransfer();
+      const open=input.click;input.click=()=>{};
+      try{card.querySelector('[data-cloud-upload=image_urls]').click();}finally{input.click=open;}
+      dt.items.add(new File(['test'],'ref.png',{type:'image/png'}));input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));
     })()`);
-    await js(`window.selectCloud=(index,id)=>{const c=document.querySelectorAll('[data-card]')[index],s=c.querySelector('[data-field=model]');s.value=id;s.dispatchEvent(new Event('change',{bubbles:true}));};window.setCloud=(index,key,value)=>{const el=document.querySelectorAll('[data-card]')[index].querySelector('[data-field='+key+']');el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}));};selectCloud(0,'si:dola-seedream-5-0-pro-260628');selectCloud(1,'si:dreamina-seedance-2-0-260128-max');setCloud(0,'prompt','静物摄影');setCloud(1,'prompt','电影镜头');`);
-    await js("document.querySelectorAll('[data-card]')[0].querySelector('[data-mode=image]').click();(()=>{const input=document.querySelectorAll('[data-card]')[0].querySelector('.cloud-upload'),dt=new DataTransfer();dt.items.add(new File(['test'],'ref.png',{type:'image/png'}));input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));})()");
     await wait("document.querySelectorAll('[data-card]')[0].querySelector('[data-field=image_urls]')?.value.includes('https://cdn.example.com/smoke/tencent/')");
     await js("setCloud(0,'prompt','静物摄影');");
     if(await js("!!document.querySelector('[data-field=steps]')"))throw Error('Local sampler controls shown for cloud');
+    await editCard(1);
     await js("document.querySelectorAll('[data-card]')[1].querySelector('[data-mode=image]').click();setCloud(1,'prompt','电影镜头从首帧移动到尾帧');setCloud(1,'first_frame','https://cdn.example/first.png');setCloud(1,'last_frame','https://cdn.example/last.png');");
     await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
+    await editCard(0);
     await js("document.querySelectorAll('[data-card]')[0].querySelector('.generate').click()");
     await wait("!!document.querySelectorAll('[data-card]')[0].querySelector('.result-stage img')?.naturalWidth");
+    await editCard(1);
     await js("document.querySelectorAll('[data-card]')[1].querySelector('.generate').click()");
     await wait("document.querySelectorAll('[data-card]')[1].querySelector('.result-stage video')?.readyState>=1");
     const mediaURL=await js("document.querySelectorAll('[data-card]')[1].querySelector('.result-stage video').getAttribute('src')");
@@ -372,11 +394,14 @@ app.whenReady().then(async()=>{
     await js("document.querySelector('.project-tile').click()");
     await wait("!document.querySelector('#editor').hidden && document.querySelectorAll('[data-card]').length===2");
     if(!await js("document.querySelectorAll('[data-card]')[1].querySelector('[data-field=first_frame]').value==='https://cdn.example/first.png'"))throw Error('Cloud draft did not persist');
+    await editCard(1);
     await js("selectCloud(1,'si:minimax-h3');document.querySelectorAll('[data-card]')[1].querySelector('[data-mode=text]').click();setCloud(1,'prompt','海岸线');");
     if(!await js("document.querySelectorAll('[data-card]')[1].querySelector('[data-field=resolution]').value==='768P'"))throw Error('MiniMax resolution not reset');
+    await editCard(1);
     await js("document.querySelectorAll('[data-card]')[1].querySelector('.generate').click()");
     await wait(`smokeApi('/api/projects/${project.block_id}/history').then(r=>r.history.filter(h=>h.body.status==='completed').length===3)`);
     await js("selectCloud(1,'si:doubao-seedance-2-0-fast-260128-max');document.querySelectorAll('[data-card]')[1].querySelector('[data-mode=reference]').click();setCloud(1,'prompt','@Image1 参考 @Video1 运镜');setCloud(1,'image_urls','https://cdn.example/image.png');setCloud(1,'video_urls','https://cdn.example/video.mp4');");
+    await editCard(1);
     await js("document.querySelectorAll('[data-card]')[1].querySelector('.generate').click()");
     await wait(`smokeApi('/api/projects/${project.block_id}/history').then(r=>r.history.filter(h=>h.body.status==='completed').length===4)`);
     await wait("document.querySelectorAll('[data-card]')[1].querySelectorAll('.history-strip button').length===3 && !document.querySelector('.generation-progress')");
@@ -404,6 +429,7 @@ app.whenReady().then(async()=>{
     await wait("document.querySelectorAll('.asset-card').length===2 && [...document.querySelectorAll('.asset-card img')].every(i=>i.naturalWidth>0)");
     fs.writeFileSync(path.join(directory,'cloud-assets.png'),(await win.webContents.capturePage()).toPNG());
     if(!await js("(()=>{const c=document.createElement('canvas');c.getContext('2d').drawImage(document.querySelector('.asset-card img'),0,0);try{c.toDataURL();return false;}catch(e){return e.name==='SecurityError';}})()"))throw Error('Cloud fixture did not reproduce a tainted canvas');
+    await editCard(2);
     await js("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{write:async items=>{window.copiedPng=[...new Uint8Array(await(await items[0].getType('image/png')).arrayBuffer())];}}});document.querySelector('.asset-card img').click()");
     await wait("document.querySelector('#image-preview').open && !document.querySelector('[data-action=copy]').disabled");
     await js("document.querySelector('[data-action=out]').click();document.querySelector('[data-action=copy]').click()");
@@ -412,10 +438,12 @@ app.whenReady().then(async()=>{
     if(!copied.toBitmap().equals(original.toBitmap()))throw Error('Cloud clipboard pixels differ from source');
     await js("document.querySelector('[data-action=close]').click()");
 
+    await editCard(0);
     await js("selectCloud(0,'si:dola-seedream-5-0-pro-260628');document.querySelectorAll('[data-card]')[0].querySelector('[data-mode=edit]').click();");
     if(!await js("!document.querySelectorAll('[data-card]')[0].querySelector('[data-mode=series]') && !!document.querySelectorAll('[data-card]')[0].querySelector('[data-field=optimize_mode]')"))throw Error('Pro mode capabilities wrong');
     await js("selectCloud(0,'si:seedream-5-0-lite-260128');document.querySelectorAll('[data-card]')[0].querySelector('[data-mode=series]').click();setCloud(0,'prompt','三个关联镜头');setCloud(0,'max_images','3');setCloud(0,'output_format','png');");
     if(await js("!!document.querySelectorAll('[data-card]')[0].querySelector('[data-mode=edit]')"))throw Error('Lite incorrectly offers interaction editing');
+    await editCard(0);
     await js("document.querySelectorAll('[data-card]')[0].querySelector('.generate').click()");
     await wait("document.querySelectorAll('[data-card]')[0].querySelectorAll('.group-outputs img').length===3");
     await wait("document.querySelector('#save-status').textContent.startsWith('已自动保存')");
@@ -423,10 +451,12 @@ app.whenReady().then(async()=>{
     if(groupSaved.body.canvas.cards[0].mode!=='series'||groupSaved.body.canvas.cards[0].drafts.series.max_images!==3)throw Error('Group draft not saved');
     await js("document.querySelectorAll('[data-card]')[0].querySelector('.card-content').scrollTop=10000");
     fs.writeFileSync(path.join(directory,'seedream-series.png'),(await win.webContents.capturePage()).toPNG());
+    await editCard(1);
     for(const family of ['doubao','dreamina']){
       await js(`selectCloud(1,'si:${family}-seedance-2-5-260628-max');document.querySelectorAll('[data-card]')[1].querySelector('[data-mode=text]').click();setCloud(1,'prompt','30 秒长镜头');setCloud(1,'duration','30');`);
       if(!await js("document.querySelectorAll('[data-card]')[1].querySelector('[data-field=duration]').max==='30'"))throw Error('Seedance 2.5 UI still capped at 15');
     }
+    await editCard(1);
     await js("document.querySelectorAll('[data-card]')[1].querySelector('.generate').click()");
     await wait(`smokeApi('/api/projects/${project.block_id}/history').then(r=>r.history.some(h=>h.body.model==='si:dreamina-seedance-2-5-260628-max'&&h.body.status==='completed'&&h.body.params.duration===30))`);
     await js("selectCloud(1,'si:dreamina-seedance-2-0-260128-max')");
@@ -456,15 +486,17 @@ app.whenReady().then(async()=>{
     await wait("document.querySelector('#inference-status').textContent.includes('已保存') && !document.querySelectorAll('[data-card]')[0].querySelector('.generate').disabled");
     if(!(await js("smokeApi('/api/settings/service-inference')")).enabled_key_ids.includes(firstKey))throw Error('Checkbox failed to enable first Key');
     await js("document.querySelector('#close-inference-settings').click()");
+    await editCard(1);
     await js(`(()=>{const select=document.querySelectorAll('[data-card]')[1].querySelector('[data-credential]');select.value='${secondSettings.active_key_id}';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
     if(await js("document.querySelectorAll('[data-card]')[0].querySelector('[data-credential]').value")!==firstKey)throw Error('Video AK choice changed image AK');
+    await editCard(1);
     await js("document.querySelectorAll('[data-card]')[1].querySelector('.generate').click()");
     await wait(`smokeApi('/api/projects/${project.block_id}/history').then(r=>r.history.some(h=>h.body.credential_id==='${secondSettings.active_key_id}'&&h.body.status==='completed'))`);
     const mixedHistory=await js(`smokeApi('/api/projects/${project.block_id}/history')`);
     if(!mixedHistory.history.some(h=>h.body.credential_id===firstKey&&h.body.type==='image'))throw Error('Mixed image history missing');
     const mixedProject=await js(`smokeApi('/api/projects/${project.block_id}')`);
     if(mixedProject.body.canvas.cards[0].credential_id!==firstKey||mixedProject.body.canvas.cards[1].credential_id!==secondSettings.active_key_id)throw Error('Per-card AK not persisted');
-    await js("document.querySelector('#fit-cards').click();document.querySelectorAll('.generation-card .card-content').forEach(el=>el.scrollTop=el.querySelector('[data-credential]').offsetTop-100)");
+    await js("document.querySelector('#fit-cards').click();document.querySelectorAll('.generation-card [data-credential]').forEach(el=>el.closest('.generation-editor').scrollTop=el.offsetTop-100)");
     fs.writeFileSync(path.join(directory,'card-aks.png'),(await win.webContents.capturePage()).toPNG());
     if(process.argv.includes('--readme'))await require('./capture-readme-scenes.cjs')({win,js,wait,directory});
     win.setContentSize(640,760);

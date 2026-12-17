@@ -31,6 +31,16 @@ def snapshot():
             'type': 'image', 'model': 'test', 'outputs': [{'remote_url': 'https://cdn.example.com/output.png', 'mime': 'image/png'}]}}}
 
 
+def test_remote_render_ids_stay_with_the_original_account():
+    draft = {'prompt': 'keep this', 'source_task_id': 'private-source'}
+    project = {'kind': 'project', 'canvas': {'cards': [{'drafts': {'reference': draft}}]}}
+    job = {'kind': 'generation', 'status': 'completed', 'params': draft, 'kling_draft_id': 'private-draft'}
+    assert p.portable(project)['canvas']['cards'][0]['drafts']['reference'] == {'prompt': 'keep this'}
+    assert p.portable(job)['params'] == {'prompt': 'keep this'}
+    assert 'kling_draft_id' not in p.portable(job)
+    assert job['kling_draft_id'] == 'private-draft' and draft['source_task_id'] == 'private-source'
+
+
 def test_fresh_uuid_copy_preserves_all_references_and_comment_text():
     source = snapshot(); before = copy.deepcopy(source); owner = uid()
     result, mapping = p.fresh_copy(source, owner)

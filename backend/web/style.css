@@ -106,7 +106,8 @@ body.studio-active{overflow:hidden}body.studio-active>header,body.studio-active>
   position:fixed;
   inset:var(--menu-y) auto auto clamp(8px, var(--menu-x), 100vw - var(--menu-width) - 8px);
   width:var(--menu-width);
-  max-height:calc(100dvh - var(--menu-y) - 8px);
+  max-height:calc(100dvh - var(--menu-y) - 8px - var(--canvas-inset));
+  overflow:auto;
   margin:0;
   padding:4px;
   color:#eee;
@@ -361,10 +362,42 @@ img[data-preview]{cursor:zoom-in}#image-preview{position:fixed;inset:0;width:100
 
 .ak-config-item{border-bottom:1px solid #333}.ak-config-item .inference-key-row{border-bottom:0}.ak-inline-editor{padding:16px;margin:0 0 12px;background:#222;border:1px solid #555;border-radius:8px}.ak-inline-editor[hidden]{display:none}.inference-key-row label{justify-content:flex-start}#studio .inference-key-row input[type=checkbox],#studio .inference-key-row input[type=radio]{flex:0 0 auto;width:16px;height:16px}
 
-/* Keep canvas preferences accessible when the bottom toolbar wraps. */
-.canvas-bottom{flex-wrap:wrap}.canvas-bottom>span{min-width:0}
+/* Only the editor needs space for window chrome and the home indicator. */
+#studio { --canvas-inset:max(env(safe-area-inset-bottom,0px),var(--canvas-covered,0px)); }
+#editor { margin-bottom:var(--canvas-inset); }
+#editor:not([hidden]) ~ #studio-message {
+  bottom:calc(var(--canvas-inset) + var(--canvas-footer-height,52px) + 8px);
+}
+#editor[data-tools-top] > .canvas-toolbar { order:-2; }
+#editor[data-tools-top] > .canvas-bottom { order:-1; border-top:0; border-bottom:1px solid #303030; }
+.canvas-bottom {
+  flex:none;
+  flex-wrap:wrap;
+  max-height:34%;
+  overflow:auto;
+  overscroll-behavior:contain;
+  gap:6px;
+  padding:7px 12px;
+}
+.canvas-bottom > span { flex:1 1 0; min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+#studio .canvas-bottom button { flex:none; padding:6px 10px; font-size:11px; color:#c6c6c6; }
+.canvas-zoom-buttons { display:flex; gap:4px; }
 #studio .zoom-sensitivity-control{display:flex;flex-shrink:0;gap:6px;margin:0;font-size:11px;white-space:nowrap}
 #studio #zoom-sensitivity{width:auto;min-width:78px;padding:5px 6px;font-size:11px;margin:0}
+@media (max-width:850px), (max-height:520px) {
+  .canvas-bottom { padding:5px 8px; gap:4px; }
+  #studio .canvas-bottom button { padding-inline:6px; }
+  .studio-nav:has(~ #editor:not([hidden])) { max-height:24vh; overflow:auto; }
+  .canvas-toolbar { max-height:40%; overflow:auto; }
+}
+/* Let the timeline scroll before it pushes the controls out of a short window. */
+#editor > #timeline-workspace { flex-shrink:1; min-height:0; }
+
+.group-outputs:has(audio) { display:grid; grid-template-columns:minmax(0,1fr); }
+.group-outputs audio,.result-stage > audio,.pinned-results audio,.album-media audio {
+  width:100%; min-width:0; max-width:100%;
+}
+#studio .result-stage > textarea[readonly] { width:100%; height:100%; margin:0; resize:none; }
 
 /* Text editing owns scrolling; canvas gestures remain outside text areas. */
 #canvas textarea{overscroll-behavior:contain;touch-action:pan-x pan-y}

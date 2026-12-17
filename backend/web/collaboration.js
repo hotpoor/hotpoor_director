@@ -319,7 +319,7 @@
   function permissions(){if(!window.directorCloud)return;button.hidden=!!window.directorPublicShare;const project=window.directorStudio.currentProject(),p=project?.permission;const edit=!p||['owner','editor','admin'].includes(p.role),comment=edit||p?.role==='commenter',generate=edit&&(!p||p.can_generate);
     fees.hidden=!mayQueryFees(project);
     $('#studio').classList.toggle('project-readonly',!edit);
-    for(const id of ['edit-project','add-assets','generation-menu-button','add-image','add-video','add-chat'])$('#'+id).disabled=!edit;
+    for(const id of ['edit-project','add-assets','generation-menu-button','add-image','add-video','add-audio','add-chat'])$('#'+id).disabled=!edit;
     document.querySelectorAll('.generation-card input,.generation-card select,.generation-card textarea,.remove-card,.chat-save-settings').forEach(e=>{if(!edit)e.disabled=true;});
     document.querySelectorAll('.generate').forEach(e=>{if(!generate)e.disabled=true;});
     document.querySelectorAll('.query-cost').forEach(e=>{e.hidden=!edit;});

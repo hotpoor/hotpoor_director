@@ -11,7 +11,7 @@ import pytest
 from tornado.httpclient import HTTPClientError
 from tornado.web import HTTPError
 
-from backend import aliyun_video
+from backend import aliyun_video, vendor_images
 from backend.inference import (BY_ID, InferenceManager, InferenceSettingsHandler, InferenceTestHandler,
     DRAFT_TTL_CHANGE_MS, ProviderError, api, discover_models, draft_expiration, load_key, payload_for,
     public_url, reported_draft_expiration, save_key, serve_output, submit)
@@ -69,24 +69,44 @@ def test_all_documented_models_send_remote_ids_without_local_sampler_parameters(
         assert payload['parameters']['resolution'] == '720P'
         assert not {'seed','steps','width','height','denoise'} & payload['parameters'].keys()
         return
+    if model.get('kling_motion'):
+        payload = payload_for(model, 'reference', {'image_urls':'https://cdn.example.com/i.jpg',
+                                                   'video_urls':'https://cdn.example.com/v.mp4'})
+        assert submit_path(model, 'reference') == '/motion-control/' + model['remote_model'].replace('motion-control-', '')
+        assert [part['type'] for part in payload['contents']] == ['image', 'video']
+        return
+    if model.get('h3_regeneration'):
+        payload = payload_for(model, 'edit', {'source_task_id':'original'})
+        assert payload == {'model':'MiniMax-H3', 'source_task_id':'original', 'resolution':'2K'}
+        return
     payload=payload_for(model,'text',{'prompt':'a film scene','duration':5})
+    if model.get('image_api') == 'gemini':
+        assert vendor_images.submit_path(model, 'text') == '/v1beta/models/' + model['remote_model'] + ':generateContent'
+        assert payload['contents'][0]['parts'] == [{'text':'a film scene'}]
+        assert 'model' not in payload
+        return
     if model.get('native_api') == 'kling':
         assert submit_path(model, 'text').rsplit('/', 1)[1] == model['remote_model']
         assert 'model' not in payload and 'seed' not in payload['settings'] and 'steps' not in payload['settings']
         assert payload.get('prompt') == 'a film scene' or payload['contents'][0] == {'type':'prompt','text':'a film scene'}
         return
-    assert payload['model']==model['remote_model']
+    assert payload['model']==('MiniMax-H3' if model.get('native_api')=='minimax' else model['remote_model'])
     assert not {'seed','steps','width','height','denoise'} & payload.keys()
     if model['type']=='image':
         if model.get('image_api') == 'grok':
             assert payload['resolution'] == '1k' and payload['aspect_ratio'] == 'auto'
         elif model.get('image_api') == 'openai':
             assert 'response_format' not in payload
+        elif model.get('image_api') == 'minimax':
+            assert payload['area'] == '1K' and payload['response_format'] == 'url'
         else:
             assert payload['response_format']=='b64_json'
     else:
         assert payload['content']==[{'type':'text','text':'a film scene'}]
-        assert payload['ratio']=='16:9'
+        if model['type']=='audio':
+            assert payload['audio_config']['sample_rate']==44100 and payload['output_format']=='mp3'
+        else:
+            assert payload['ratio']=='16:9'
 
 
 def test_grok_gateway_image_models_are_normalized_and_edit_routes_keep_reference_order(tmp_path):
@@ -570,6 +590,42 @@ def test_seedance_draft_final_validates_expiry_and_only_sends_task_reference(tmp
     assert body['params'] == dict(resolution=resolution, duration=12, ratio='9:16', prompt='Sample')
 
 
+@pytest.mark.parametrize('output_id', ['render456', None])
+def test_kling_preview_finish_uses_output_id_only(tmp_path, output_id):
+    config = {'data_dir': tmp_path}
+    save_key(config, KEY)
+    model = 'si:kling-4.5-preview-cn'
+    draft_id, card_id, final_id = 'a'*32, 'b'*32, 'c'*32
+    pool = Pool({draft_id: {'body': dict(provider='service-inference', project_id='project', card_id=card_id,
+        model=model, mode='text', status='completed', remote_task_id='remote123', kling_draft_id=output_id,
+        credential_owner='owner', credential_id='legacy', params={'draft': True, 'resolution': '480p'},
+        draft_expires_at=4_000_000_000_000)}})
+    manager = SimpleNamespace(lock=asyncio.Lock(), launch=Mock())
+    handler = SimpleNamespace(projects=None, jobs=pool, owner='owner', finish=Mock(),
+                              settings={'config': config, 'inference_manager': manager})
+    data = dict(draft_job_id=draft_id, request_id=final_id, card_id=card_id, model=model,
+                resolution='1080p', draft_id='do-not-use-client-id')
+
+    async def fetch(pool_arg, uid, owner, kind):
+        if kind == 'project':
+            return {'body': {'canvas': {'cards': [{'id': card_id, 'type': 'video'}]}}}
+        return pool.rows[uid]
+
+    models = [{'id': BY_ID[model]['remote_model'], 'type': 'video'}]
+    with patch('backend.inference.owned', fetch), patch('backend.inference.discover_models', AsyncMock(return_value=models)):
+        if not output_id:
+            with pytest.raises(HTTPError) as error:
+                asyncio.run(submit(handler, 'project', data))
+            assert error.value.status_code == 400
+            manager.launch.assert_not_called()
+            return
+        asyncio.run(submit(handler, 'project', data))
+    _, body, payload = manager.launch.call_args.args
+    assert payload == {'draft_id': output_id}
+    assert body['draft_job_id'] == draft_id and body['credential_id'] == 'legacy'
+    assert body['params'] == {'resolution': '1080p'}
+
+
 def test_seedance_final_expired_while_waiting_to_submit_never_calls_upstream(tmp_path):
     config = {'data_dir': tmp_path}
     save_key(config, KEY)
@@ -690,6 +746,24 @@ def test_key_selection_refresh_and_failed_selection_preserve_config(tmp_path):
     h.data=lambda:{'action':'select','id':'first'}
     with patch('backend.inference.discover_models',AsyncMock(side_effect=ProviderError('unavailable'))),pytest.raises(HTTPError):asyncio.run(InferenceSettingsHandler.post(h))
     assert load_keys(config)['active_key_id']=='second'
+
+
+def test_generation_inventory_reports_registered_models_and_missing_variants():
+    from backend.inference import model_inventory
+
+    models = model_inventory([
+        {'id': 'gpt-image-2.6-flare', 'type': 'llm'},
+        {'id': 'gemini-nano-banana-2.1', 'type': 'llm'},
+        {'id': 'gemini-nano-banana-unknown', 'type': 'llm'},
+        {'id': 'unregistered-image-to-audio', 'type': 'audio'},
+        {'id': 'regular-chat', 'type': 'llm'},
+    ])
+    assert [(item['id'], item['type'], item['integrated']) for item in models] == [
+        ('gpt-image-2.6-flare', 'image', True),
+        ('gemini-nano-banana-2.1', 'image', True),
+        ('gemini-nano-banana-unknown', 'image', False),
+        ('unregistered-image-to-audio', 'audio', False),
+    ]
 
 
 def test_add_key_does_not_replace_existing_and_filters_model_access(tmp_path):
